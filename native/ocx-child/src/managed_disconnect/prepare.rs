@@ -5,7 +5,7 @@ use crate::{
     managed_journal::{self, RestoreMode},
 };
 
-fn no_owned_routes(home: &Path, client: &Value) -> Result<(), String> {
+fn no_owned_routes(home: &Path, client: &Value, port: Option<u16>) -> Result<(), String> {
     for file in ["route-intent/receipt.json", "link/home-route-intent.json"] {
         if !absent(&home.join(file)) {
             return Err("disconnect requires file route cleanup".into());
@@ -38,6 +38,9 @@ fn no_owned_routes(home: &Path, client: &Value) -> Result<(), String> {
             Some("codex" | "claude") => (),
             Some(id) if never_applied && records.get(id).is_some() => (),
             Some("opencode") => crate::opencode_integration::verify_absent()?,
+            Some("droid") => crate::opencode_integration::verify_droid_absent(
+                port.ok_or("missing local port for Factory Droid route verification")?,
+            )?,
             _ => return Err("selected integration requires file route cleanup".into()),
         }
     }
@@ -121,7 +124,11 @@ pub(super) fn run(
         let client = config["client"].take();
         let applied = file_routes::bound(home, &id)?;
         if applied.is_none() {
-            no_owned_routes(home, &client)?;
+            let port = config["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p != 0);
+            no_owned_routes(home, &client, port)?;
         }
         let ownership: disconnect_catalog::CatalogOwnership =
             serde::Deserialize::deserialize(&client).map_err(|_| "invalid catalog ownership")?;

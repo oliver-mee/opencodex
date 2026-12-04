@@ -4526,6 +4526,68 @@ fn run_without_contention(cmd: &mut Command) -> std::process::Output {
 
 #[cfg(unix)]
 #[test]
+fn disconnect_without_route_receipt_checks_selected_droid_settings() {
+    let _lifecycle = FULL_CLIENT_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("disconnect-droid");
+    let home = &scratch.0;
+    let token = format!("ocx_data_{}", "b".repeat(40));
+    let mut config = fixture_link_config(
+        19930,
+        19931,
+        "lnk_0123456789abcdef",
+        "test-key",
+        &ocx_child::relay_auth::token_fingerprint_hex(&token),
+    );
+    config["client"]["selectedClients"] = serde_json::json!(["droid"]);
+    let config_path = home.join("config.json");
+    fs::write(&config_path, config.to_string()).unwrap();
+    let key = home.join("service-api-token");
+    ocx_child::platform::write_private_atomic(&key, token.as_bytes()).unwrap();
+    let settings = home.join(".factory/settings.json");
+    fs::create_dir(settings.parent().unwrap()).unwrap();
+    let run = || {
+        run_without_contention(
+            Command::new(env!("CARGO_BIN_EXE_ocx"))
+                .args(["disconnect", "--keep-catalog", "--json"])
+                .env_clear()
+                .env("HOME", home)
+                .env("OPENCODEX_HOME", home)
+                .env("CODEX_HOME", home),
+        )
+    };
+    for route in [
+        r#"{"customModels":[{"displayName":"Personal","baseUrl":"http://localhost:19930/v1"}]}"#,
+        r#"{"customModels":[{"displayName":"OpenCodex: Test","baseUrl":"http://example.test/v1"}]}"#,
+        r#"{"customModels":[{"displayName":"Personal"}]}"#,
+    ] {
+        fs::write(&settings, route).unwrap();
+        let refused = run();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Factory Droid routing"));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), route);
+        assert_eq!(fs::read_to_string(&key).unwrap(), token);
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            config.to_string()
+        );
+    }
+    let personal =
+        r#"{"customModels":[{"displayName":"Personal","baseUrl":"http://localhost:19932/v1"}]}"#;
+    fs::write(&settings, personal).unwrap();
+    let disconnected = run();
+    assert!(
+        disconnected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), personal);
+    assert!(!key.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn public_disconnect_resumes_stock_receipts_preserving_local_settings() {
     let _lifecycle = FULL_CLIENT_LIFECYCLE
         .lock()

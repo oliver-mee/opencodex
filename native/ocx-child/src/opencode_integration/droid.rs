@@ -415,6 +415,33 @@ pub(super) fn verify_precedence(
     Ok(())
 }
 
+pub(super) fn verify_absent(path: &Path, port: u16) -> Result<(), String> {
+    verify_precedence(path, [])?;
+    let Some(bytes) = super::optional_bytes(path)? else {
+        return Ok(());
+    };
+    let document = Document::parse(&bytes)?;
+    for row in rows(&document)? {
+        let row = row.value();
+        let url = row["baseUrl"]
+            .as_str()
+            .and_then(|url| url::Url::parse(url).ok());
+        if row["displayName"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("OpenCodex:"))
+            || url.as_ref().is_none_or(|url| {
+                matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                    && url.port() == Some(port)
+            })
+        {
+            return Err(
+                "Factory Droid routing cannot be ruled out without a cleanup receipt".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn recorded_rows(doc: &Document, owner: Option<&Value>) -> Result<Vec<Value>, String> {
     let keys = recorded(owner)?;
     Ok(rows(doc)?

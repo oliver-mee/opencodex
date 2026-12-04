@@ -339,6 +339,11 @@ fn target_bytes(client: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(unix)]
+pub(crate) fn verify_droid_absent(port: u16) -> Result<(), String> {
+    droid::verify_absent(&crate::client_export::destination("droid")?, port)
+}
+
+#[cfg(unix)]
 pub(crate) fn verify_absent() -> Result<(), String> {
     let path = target();
     if let Some(bytes) = optional_bytes(&path)? {
