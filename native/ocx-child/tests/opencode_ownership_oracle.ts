@@ -42,13 +42,13 @@ assert.deepEqual(readFileIntentOriginals()?.clients, {pi:{modelNames:"alias"}});
 const {buildClientConfigText} = await import("../../../src/clients/config-export");
 const config = JSON.parse(readFileSync(join(home!, "config.json"), "utf8"));
 const documents = JSON.parse(readFileSync(exportsPath!, "utf8"));
-for (const client of ["opencode", "pi", "prime", "aside", "omo", "cline", "hermes", "mcode", "gajae", "omp", "commandcode", "kilo", "zcode", "qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "t3code", "openclaw", "raycast", "kimi", "droid"] as const) {
+for (const client of ["opencode", "pi", "prime", "aside", "omo", "cline", "hermes", "mcode", "gajae", "omp", "commandcode", "kilo", "zcode", "qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "t3code", "openclaw", "raycast", "kimi", "droid", "dsh"] as const) {
   const expected = buildClientConfigText(client, {
     baseUrl: `http://127.0.0.1:${config.port}/v1`, models: receipt.models ?? [], config,
   });
   assert.deepEqual(documents[client], expected.document, client);
   if (client === "kimi") assert.equal(readFileSync(join(home!,"generated-kimi.toml"),"utf8"),expected.text);
-  if (client === "hermes" || client === "mcode" || client === "gajae" || client === "omp" || client === "raycast") assert.equal(readFileSync(join(home!, `generated-${client}.yaml`), "utf8"), expected.text);
+  if (client === "hermes" || client === "mcode" || client === "gajae" || client === "omp" || client === "raycast" || client === "dsh") assert.equal(readFileSync(join(home!, `generated-${client}.yaml`), "utf8"), expected.text);
 }
 
 const {ompModelsConfigPath,zcodeConfigPath} = await import("../../../src/clients/config-export");

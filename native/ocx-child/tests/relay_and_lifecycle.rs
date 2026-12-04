@@ -261,7 +261,7 @@ fn check_persistent_opencode(home: &Path, server: &MockHomeServer) {
         }
         documents.insert(client.to_owned(), exported);
     }
-    for client in ["hermes", "mcode", "omp", "gajae", "raycast"] {
+    for client in ["hermes", "mcode", "omp", "gajae", "raycast", "dsh"] {
         let yaml_path = home.join(format!("generated-{client}.yaml"));
         let args = [
             "export",
@@ -273,7 +273,13 @@ fn check_persistent_opencode(home: &Path, server: &MockHomeServer) {
         ];
         let doc = run(&args);
         let yaml = fs::read_to_string(&yaml_path).unwrap();
-        if client == "raycast" {
+        if client == "dsh" {
+            assert!(yaml.starts_with("llm-pi-ai:\n  providers:\n    opencodex:\n"));
+            let provider = &doc["llm-pi-ai"]["providers"]["opencodex"];
+            assert_eq!(provider["api"], "openai-responses");
+            assert_eq!(provider["headers"]["Authorization"], "Bearer ocx_data_dsh");
+            assert_eq!(provider["models"][0]["maxTokens"], 2048);
+        } else if client == "raycast" {
             assert!(yaml.starts_with("providers:\n  - id: opencodex\n"));
             let model = &doc["providers"][0]["models"][0];
             assert_eq!(model["name"], "Ocx Codex Fixture");

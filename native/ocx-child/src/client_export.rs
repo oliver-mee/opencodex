@@ -1,5 +1,6 @@
 //! Headless app config export using the current authenticated Link and its model roster.
 mod droid;
+pub(crate) mod dsh;
 mod gentle_shell;
 pub(crate) mod kimi;
 mod omp;
@@ -20,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: ocx export --client <opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid> [--model-names <alias|routed>] [--json] [--out <path>] [--force]";
+const USAGE: &str = "Usage: ocx export --client <opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid|dsh> [--model-names <alias|routed>] [--json] [--out <path>] [--force]";
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -31,6 +32,7 @@ struct ExportSettings {
     providers: Providers,
     codex_account_namespaces: BTreeMap<String, serde::de::IgnoredAny>,
     omo_client_export: Value,
+    combos: Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -391,6 +393,21 @@ pub(crate) fn provider_config(
             droid_efforts: None,
         });
     }
+    if client == "dsh" {
+        let base_url = format!("http://{}:{port}/v1", probe_hostname(host));
+        let doc = dsh::document(
+            &base_url,
+            routed,
+            config.providers.openai.codex_account_mode.as_deref() == Some("direct"),
+            &config.combos,
+        );
+        return Ok(ProviderDocument {
+            yaml: Some(crate::opencode_integration::yaml::render(&doc)),
+            config: doc.value(),
+            model_names: None,
+            droid_efforts: None,
+        });
+    }
     if client == "droid" {
         let base_url = format!("http://{}:{port}/v1", probe_hostname(host));
         return Ok(ProviderDocument {
@@ -662,6 +679,9 @@ pub(crate) fn destination(client: &str) -> Result<PathBuf, String> {
     if client == "droid" {
         return Ok(home.join(".factory/settings.json"));
     }
+    if client == "dsh" {
+        return Ok(dsh::home()?.join("settings.yaml"));
+    }
     if client == "kimi" {
         return crate::route_installation::target(client)
             .ok_or_else(|| "invalid Kimi Code config directory".into());
@@ -892,6 +912,7 @@ fn parse<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
                     | "raycast"
                     | "kimi"
                     | "droid"
+                    | "dsh"
                     | "zcode"
                     | "kilo"
                     | "cline"
@@ -1045,9 +1066,12 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
     }
     let (doc, text) = if matches!(client, "omp" | "gajae") {
         yaml_clients::agent_models(client, listener.port, &models)
-    } else if matches!(client, "raycast" | "kimi") {
+    } else if matches!(client, "raycast" | "kimi" | "dsh") {
         if client == "kimi" {
             validate_kimi(home)?;
+        }
+        if client == "dsh" && !local_admission(&managed_link::read_config::<Value>(home)?) {
+            return Err("DSH requires a loopback-only listener.".into());
         }
         let provider = provider_config(home, client, &models, None)?;
         (
@@ -1095,7 +1119,7 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
     if json
         && matches!(
             client,
-            "hermes" | "mcode" | "omp" | "gajae" | "openclaw" | "raycast" | "kimi"
+            "hermes" | "mcode" | "omp" | "gajae" | "openclaw" | "raycast" | "kimi" | "dsh"
         )
     {
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -1135,6 +1159,16 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
             (
                 rows.len(),
                 rows.values().filter(|r| r["limit"].is_null()).count(),
+            )
+        } else if client == "dsh" {
+            let rows = doc["llm-pi-ai"]["providers"]["opencodex"]["models"]
+                .as_array()
+                .unwrap();
+            (
+                rows.len(),
+                rows.iter()
+                    .filter(|row| row["contextWindow"].is_null())
+                    .count(),
             )
         } else if client == "droid" {
             let count = doc["customModels"].as_array().unwrap().len();
@@ -1197,6 +1231,9 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
         println!("Destination: {}", crate::managed_cli::terminal_text(&dest));
         println!("Merge this generated configuration into that file; do not replace it.");
         let hint = match client {
+            "dsh" => {
+                "DSH uses a non-secret loopback bearer placeholder in settings.yaml; loopback needs no key."
+            }
             "droid" => {
                 "Factory Droid reads keyless models from settings.json. Select one with /model."
             }

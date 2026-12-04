@@ -3,6 +3,10 @@ mod data;
 use serde_json::Value;
 
 pub(crate) fn output_budget(context: u64, model: &Value) -> u64 {
+    known_output_budget(context, model).unwrap_or(32_000.min(context))
+}
+
+pub(crate) fn known_output_budget(context: u64, model: &Value) -> Option<u64> {
     let limit = model["maxTokens"].as_u64().filter(|&n| n > 0).or_else(|| {
         let provider = model["provider"].as_str()?;
         let aliases = data::PROVIDER_ALIASES;
@@ -18,7 +22,7 @@ pub(crate) fn output_budget(context: u64, model: &Value) -> u64 {
             .ok()
             .map(|i| rows[i].2)
     });
-    limit.unwrap_or(32_000).min(context)
+    limit.map(|limit| limit.min(context))
 }
 
 #[cfg(unix)]
