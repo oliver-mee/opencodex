@@ -5353,7 +5353,18 @@ fn full_client_enrolls_from_stdin_and_preserves_prior_catalog() {
         let reached = home.join("enrollment-before-config.reached");
         let start = std::time::Instant::now();
         while !reached.exists() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            if interrupted.try_wait().unwrap().is_some() {
+                let out = interrupted.wait_with_output().unwrap();
+                panic!(
+                    "enrollment exited before the recovery barrier: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                interrupted.kill().unwrap();
+                interrupted.wait().unwrap();
+                panic!("enrollment did not reach the recovery barrier");
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         interrupted.kill().unwrap();
