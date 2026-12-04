@@ -471,6 +471,60 @@ if (native.document.clients.pi.enabled) {
   }
 }
 
+if (native.document.clients.aside.enabled) {
+  const root = join(home, ".aside");
+  const registry = join(root, "accounts.json");
+  const first = join(root, "u/0/models.json");
+  const second = join(root, "u/3/models.json");
+  mkdirSync(dirname(first), {recursive:true});
+  mkdirSync(dirname(second), {recursive:true});
+  writeFileSync(registry, JSON.stringify({currentAccountId:0, accounts:[
+    {id:0,userId:"fixture-primary"}, {id:3,userId:"fixture-secondary"},
+  ]}));
+  const original = '{"providers":{"personal":{"keep":true}},"extra":3}\n';
+  writeFileSync(first, original);
+  writeFileSync(second, original);
+  const run = (...args: string[]) => runNative(args, process.env);
+  const local = (action: string) => run("route", "to", "aside", action, "--local", "--device", native.linkId, "--json");
+  const status = (profile: string) => {
+    const result = run("integration", "client", "status", "--client", "aside", "--profile", profile, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const stock = await materializeRouteIntent({
+    home, config: load("config.json"), document: native.document, models: native.models, linkId: native.linkId,
+    statePath: join(home, "stock-route-intent"), localOff: [], onlyClients: ["aside"],
+  });
+  assert.equal(stock.outcomes.find(row => row.client === "aside")?.outcome, "current");
+  const stockOwners = ["0","3"].map(id => load(`integrations/aside-profiles/${id}/records.json`).aside);
+  const expected = [first, second].map(file => readFileSync(file, "utf8"));
+  assert.equal(status("0").state, "current");
+  assert.equal(status("3").state, "current");
+  const misbound = run("integration", "client", "restore", "--op", stockOwners[0].opId, "--client", "aside", "--profile", "3", "--json");
+  assert.notEqual(misbound.status, 0);
+  for (const [index, profile] of ["0","3"].entries()) {
+    const undo = run("integration", "client", "restore", "--op", stockOwners[index].opId, "--client", "aside", "--profile", profile, "--json");
+    assert.equal(undo.status, 0, undo.stderr);
+    assert.equal(readFileSync([first, second][index], "utf8"), original);
+  }
+  const enabled = local("inherit");
+  assert.equal(enabled.status, 0, enabled.stderr);
+  for (const [index, profile] of ["0","3"].entries()) {
+    assert.equal(readFileSync([first, second][index], "utf8"), expected[index]);
+    const record = load(`integrations/aside-profiles/${profile}/records.json`).aside;
+    for (const key of ["blockFingerprint","semanticBlockFingerprint","fileFingerprint","fragmentPaths"])
+      assert.deepEqual(record[key], stockOwners[index][key], key);
+  }
+  const disabled = local("off");
+  assert.equal(disabled.status, 0, disabled.stderr);
+  for (const file of [first, second]) assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), JSON.parse(original));
+  setLocalRouteIntentOff("aside", false, join(home, "route-intent"));
+  for (const file of [first, second]) { unlinkSync(file); rmdirSync(dirname(file)); }
+  unlinkSync(registry);
+  rmdirSync(join(root,"u"));
+  rmdirSync(root);
+}
+
 if (native.document.clients.dsh.enabled) {
   const dir = join(home, "dsh home");
   const desktop = join(dir, "profiles/desktop");

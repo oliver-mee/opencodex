@@ -84,6 +84,7 @@ pub(super) fn cleanup(
                 !matches!(
                     id.as_str(),
                     "opencode"
+                        | "aside"
                         | "pi"
                         | "prime"
                         | "omo"
@@ -114,6 +115,7 @@ pub(super) fn cleanup(
                 !matches!(
                     id.as_str(),
                     "opencode"
+                        | "aside"
                         | "pi"
                         | "prime"
                         | "omo"
@@ -140,20 +142,6 @@ pub(super) fn cleanup(
             }) {
                 return Err("disconnect requires another owned file integration adapter".into());
             }
-            let aside = store.join("aside-profiles");
-            if !absent(&aside) {
-                for entry in fs::read_dir(aside).map_err(|e| e.to_string())? {
-                    let entry = entry.map_err(|e| e.to_string())?;
-                    if !entry.file_type().is_ok_and(|t| t.is_dir())
-                        || !opencode::read_records(&entry.path())?
-                            .as_object()
-                            .unwrap()
-                            .is_empty()
-                    {
-                        return Err("Aside profile requires route cleanup".into());
-                    }
-                }
-            }
             let mut receipt = route_intent::disconnect_receipt(home, link, &old)?;
             let path = home.join("route-intent/receipt.json");
             persist(&path, &receipt)?;
@@ -178,6 +166,35 @@ pub(super) fn cleanup(
                             }
                             .into();
                             continue;
+                        }
+                    }
+                    Some("aside") => {
+                        guard()?;
+                        match crate::aside_profiles::apply(
+                            home,
+                            false,
+                            &Value::String("none".into()),
+                            Some(models),
+                            false,
+                            recover,
+                        ) {
+                            Ok(outcome) if outcome["outcome"] == "current" => {}
+                            result => {
+                                let (outcome, message) = match result {
+                                    Ok(row) => (
+                                        row["outcome"].clone(),
+                                        row["message"]
+                                            .as_str()
+                                            .unwrap_or("Aside route cleanup failed")
+                                            .to_owned(),
+                                    ),
+                                    Err(message) => ("failed".into(), message),
+                                };
+                                row["outcome"] = outcome;
+                                row["message"] = message.clone().into();
+                                provider_failure.get_or_insert(message);
+                                continue;
+                            }
                         }
                     }
                     Some(

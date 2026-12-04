@@ -299,36 +299,32 @@ impl ApplyReceipt {
 }
 
 /// Aside has one optional legacy owner and separate per-account owners.
-pub(crate) fn aside_profile_owned(dir: &Path) -> Result<bool, String> {
-    let dir = dir.join("aside-profiles");
-    crate::platform::reject_symlink(&dir)?;
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let valid = name.to_str().is_some_and(|s| {
-            s.parse::<u64>()
-                .is_ok_and(|id| id < (1u64 << 53) && id.to_string() == s)
-        });
-        if !valid || !entry.file_type().is_ok_and(|m| m.is_dir()) {
-            return Err("invalid Aside profile store".into());
-        }
-        let records = crate::opencode_integration::read_records(&entry.path())?;
-        if records.as_object().unwrap().keys().any(|id| id != "aside") {
-            return Err("Aside profile storage names another client".into());
-        }
-        if records.get("aside").is_some() {
-            return Ok(true);
+fn project_aside_outcome(row: &mut Value, outcome: &Value) {
+    let row = row.as_object_mut().unwrap();
+    for key in ["outcome", "target", "message"] {
+        if let Some(value) = outcome.get(key) {
+            row.insert(key.to_owned(), value.clone());
+        } else {
+            row.remove(key);
         }
     }
-    Ok(false)
 }
 
-/// Recheck unowned file routes against the current installation and ownership state.
+impl ApplyReceipt {
+    pub(crate) fn model_roster(&self) -> Option<&[Value]> {
+        self.data["models"].as_array().map(Vec::as_slice)
+    }
+
+    pub(crate) fn finish_aside(mut self, outcome: &Value) -> Result<(), String> {
+        project_aside_outcome(&mut self.data["outcomes"][self.index], outcome);
+        self.publish()
+    }
+}
+
+pub(crate) fn aside_profile_owned(dir: &Path) -> Result<bool, String> {
+    crate::aside_profiles::needs_cleanup(dir)
+}
+
 pub(crate) fn finish_unowned_files(
     home: &Path,
     link: &str,
@@ -351,8 +347,14 @@ pub(crate) fn finish_unowned_files(
         if !policy.applies_to(id) || id == "opencode" || !(file_client(id) || id == "aside") {
             continue;
         }
-        let owned = owners.get(id).is_some()
-            || (id == "aside" && aside_profile_owned(&home.join("integrations"))?);
+        if id == "aside" {
+            let outcome = crate::aside_profiles::apply(home, policy.enabled(id), policy.aside_accounts(),
+                models, overwrite.permits(id), false)
+                .unwrap_or_else(|_| json!({"outcome":"failed","message":"Local client could not be reconciled safely"}));
+            project_aside_outcome(row, &outcome);
+            continue;
+        }
+        let owned = owners.get(id).is_some();
         if matches!(
             id,
             "pi" | "prime"

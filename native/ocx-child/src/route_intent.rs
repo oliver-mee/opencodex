@@ -459,6 +459,9 @@ impl Policy {
     pub(crate) fn syncing(&self) -> bool {
         self.sync_read.is_some()
     }
+    pub(crate) fn aside_accounts(&self) -> &serde_json::Value {
+        &self.document["clients"]["aside"]["accounts"]
+    }
     pub(crate) fn model_names(&self, id: &str) -> Option<&str> {
         self.document["clients"][id]["modelNames"].as_str()
     }

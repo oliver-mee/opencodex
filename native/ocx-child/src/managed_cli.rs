@@ -173,7 +173,7 @@ pub fn run(args: &[String]) -> u8 {
     let result = match parts.as_slice() {
         ["--help"] | ["help"] | ["-h"] => {
             println!(
-                "OpenCodex headless Remote Link client\n\n  start [--foreground] [--port PORT]\n  ensure\n  stop\n  restart\n  service status [--json]\n  service install|repair|start|stop|restart|upgrade|rollback|uninstall (macOS LaunchAgent)\n  health [--json]\n  ready [--json] [--wait [--timeout SECONDS]]\n  status [--json]\n  connect --link --key-stdin --link-id ID --tunnel-port PORT [--clients LIST] [--no-sync] [--catalog-timeout SECONDS]\n  connect status [--json]\n  disconnect [--keep-catalog] [--recover-config --yes] [--json] [--expect-link LINK_ID]\n  link port [--json]\n  link join ALIAS --probe [--expect-fingerprint SHA256:…] [--json]\n  link join ALIAS --expect-fingerprint SHA256:… [--clients LIST] [--json]\n  link status [--json]\n  link capture start [--minutes 1-60]|stop|status [--json]\n  link diagnostics [--limit N] [--since TIME] [--json]\n  config show [--json]\n  route to status|sync [--device this|LINK_ID] [--json]\n  route to codex|opencode|claude|grok|claude-desktop|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|dsh|kilo|gajae|mcode|omp|hermes off|inherit --local [--device this|LINK_ID] [--json]\n  route inspect --json\n  export --client opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid|dsh [--model-names alias|routed] [--json] [--out PATH] [--force]\n  integration client enable|disable --client CLIENT [--device this] [--json]\n  integration client status --client opencode|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|dsh|kilo|gajae|mcode|omp|hermes [--json]\n  integration client history [--client CLIENT] [--profile ID] [--json]\n  agent effort|sidecar|guidance|injection status [--json]\n  memory | observe memory [--limit N] [--json]\n  system [status|health|settings|startup health] [--json]\n  models --json\n  sync [--expect-link LINK_ID] [--json]\n  sync-cache [--json]\n  codex [args...]\n  claude [args...]\n  opencode [args...]"
+                "OpenCodex headless Remote Link client\n\n  start [--foreground] [--port PORT]\n  ensure\n  stop\n  restart\n  service status [--json]\n  service install|repair|start|stop|restart|upgrade|rollback|uninstall (macOS LaunchAgent)\n  health [--json]\n  ready [--json] [--wait [--timeout SECONDS]]\n  status [--json]\n  connect --link --key-stdin --link-id ID --tunnel-port PORT [--clients LIST] [--no-sync] [--catalog-timeout SECONDS]\n  connect status [--json]\n  disconnect [--keep-catalog] [--recover-config --yes] [--json] [--expect-link LINK_ID]\n  link port [--json]\n  link join ALIAS --probe [--expect-fingerprint SHA256:…] [--json]\n  link join ALIAS --expect-fingerprint SHA256:… [--clients LIST] [--json]\n  link status [--json]\n  link capture start [--minutes 1-60]|stop|status [--json]\n  link diagnostics [--limit N] [--since TIME] [--json]\n  config show [--json]\n  route to status|sync [--device this|LINK_ID] [--json]\n  route to codex|opencode|claude|grok|claude-desktop|aside|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|dsh|kilo|gajae|mcode|omp|hermes off|inherit --local [--device this|LINK_ID] [--json]\n  route inspect --json\n  export --client opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid|dsh [--model-names alias|routed] [--json] [--out PATH] [--force]\n  integration client enable|disable --client CLIENT [--device this] [--json]\n  integration client status --client opencode|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|dsh|kilo|gajae|mcode|omp|hermes [--json]\n  integration client status --client aside [--profile ID] [--json]\n  integration client history [--client CLIENT] [--profile ID] [--json]\n  agent effort|sidecar|guidance|injection status [--json]\n  memory | observe memory [--limit N] [--json]\n  system [status|health|settings|startup health] [--json]\n  models --json\n  sync [--expect-link LINK_ID] [--json]\n  sync-cache [--json]\n  codex [args...]\n  claude [args...]\n  opencode [args...]"
             );
             Ok(())
         }
@@ -351,18 +351,45 @@ pub fn run(args: &[String]) -> u8 {
             return crate::integration_history::command(&resolve_opencodex_home(), flags);
         }
         #[cfg(unix)]
-        ["integration", "client", "restore", "--op", id, flags @ ..]
-            if flags
-                .iter()
-                .all(|f| matches!(*f, "--confirm-drift" | "--json")) =>
-        {
-            crate::opencode_integration::restore(
-                &resolve_opencodex_home(),
-                id,
-                flags.contains(&"--confirm-drift"),
-            )
-            .map(|v| println!("{}", v))
-        }
+        [
+            "integration",
+            "client",
+            "status" | "show" | "list",
+            "--client",
+            "aside",
+            flags @ ..,
+        ] => (|| -> Result<(), String> {
+            let profile = aside_profile(flags, false)?;
+            let result =
+                crate::opencode_integration::aside_status(&resolve_opencodex_home(), profile)?;
+            if flags.contains(&"--json") {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            } else {
+                for row in result["profiles"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(std::slice::from_ref(&result))
+                {
+                    println!(
+                        "Aside profile {}: {}",
+                        row["profileId"],
+                        row["state"].as_str().unwrap()
+                    );
+                }
+            }
+            Ok(())
+        })(),
+        #[cfg(unix)]
+        ["integration", "client", "restore", "--op", id, flags @ ..] => aside_profile(flags, true)
+            .and_then(|profile| {
+                crate::opencode_integration::restore(
+                    &resolve_opencodex_home(),
+                    id,
+                    flags.contains(&"--confirm-drift"),
+                    profile,
+                )
+            })
+            .map(|v| println!("{}", v)),
         ["models", "--json"] => crate::managed_link::HomeRead::open(&resolve_opencodex_home())
             .and_then(|c| crate::model_roster::fetch(&c))
             .map(|rows| println!("{}", serde_json::to_string(&rows).unwrap())),
@@ -424,10 +451,10 @@ pub fn run(args: &[String]) -> u8 {
         | [
             "route",
             "to",
-            "opencode" | "claude" | "codex" | "grok" | "claude-desktop" | "pi" | "prime" | "omo"
-            | "gentle-shell" | "commandcode" | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai"
-            | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" | "dsh" | "zcode"
-            | "kilo" | "gajae" | "mcode" | "omp" | "hermes",
+            "opencode" | "claude" | "codex" | "grok" | "claude-desktop" | "aside" | "pi" | "prime"
+            | "omo" | "gentle-shell" | "commandcode" | "qoder" | "qoder-cn" | "workbuddy"
+            | "workbuddy-ai" | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid"
+            | "dsh" | "zcode" | "kilo" | "gajae" | "mcode" | "omp" | "hermes",
             "off" | "inherit",
             flags @ ..,
         ] => {
@@ -482,6 +509,7 @@ pub fn run(args: &[String]) -> u8 {
                         } else if matches!(
                             parts[2],
                             "pi" | "prime"
+                                | "aside"
                                 | "omo"
                                 | "gentle-shell"
                                 | "commandcode"
@@ -582,4 +610,32 @@ pub fn run(args: &[String]) -> u8 {
             1
         }
     }
+}
+
+#[cfg(unix)]
+fn aside_profile(flags: &[&str], restore: bool) -> Result<Option<u64>, String> {
+    let mut profile = None;
+    let mut explicit = false;
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--json" => (),
+            "--confirm-drift" if restore => (),
+            "--client" if restore && !explicit && flags.next() == Some("aside") => explicit = true,
+            "--profile" if profile.is_none() => {
+                let id = flags.next().ok_or("--profile requires an account ID")?;
+                profile = Some(
+                    id.parse::<u64>()
+                        .ok()
+                        .filter(|n| *n < 1 << 53 && n.to_string() == id)
+                        .ok_or("invalid Aside profile ID")?,
+                );
+            }
+            _ => return Err(format!("unsupported integration option {flag}")),
+        }
+    }
+    if restore && profile.is_some() && !explicit {
+        return Err("--profile requires --client aside".into());
+    }
+    Ok(profile)
 }

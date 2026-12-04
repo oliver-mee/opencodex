@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(unix)]
+mod aside_profiles;
+#[cfg(unix)]
 mod claude;
 #[cfg(unix)]
 mod claude_agents;

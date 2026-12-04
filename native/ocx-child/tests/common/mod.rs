@@ -38,6 +38,7 @@ pub struct MockHomeState {
     pub route_unavailable: AtomicBool,
     pub claude_route: AtomicBool,
     pub enabled_file_routes: Mutex<HashSet<String>>,
+    pub aside_accounts: Mutex<Option<serde_json::Value>>,
     pub grok_route: AtomicBool,
     pub codex_route: AtomicBool,
     pub settings_status: AtomicU16,
@@ -85,6 +86,7 @@ impl MockHomeServer {
             route_unavailable: AtomicBool::new(false),
             claude_route: AtomicBool::new(false),
             enabled_file_routes: Mutex::new(HashSet::new()),
+            aside_accounts: Mutex::new(None),
             grok_route: AtomicBool::new(false),
             codex_route: AtomicBool::new(false),
             settings_status: AtomicU16::new(200),
@@ -383,6 +385,11 @@ fn handle_mock_home_socket(
             for id in ids {
                 clients.insert(id.to_owned(), serde_json::json!({"enabled":id=="opencode" || st.enabled_file_routes.lock().unwrap().contains(id) || (id=="grok" && st.grok_route.load(Ordering::SeqCst)) || (id=="codex" && st.codex_route.load(Ordering::SeqCst)) || (id=="claude" && st.claude_route.load(Ordering::SeqCst))}));
                 sources.insert(id.to_owned(), serde_json::json!("device"));
+                if id == "aside"
+                    && let Some(accounts) = st.aside_accounts.lock().unwrap().clone()
+                {
+                    clients.get_mut(id).unwrap()["accounts"] = accounts;
+                }
             }
             let body=serde_json::json!({"version":1,"home":{"name":"fixture","version":"1"},"clients":clients,"sources":sources}).to_string();
             let _ = write!(

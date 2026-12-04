@@ -988,11 +988,14 @@ mod writer {
             path,
             desired.map_or(&Value::Null, |d| &d.config),
             desired.is_some(),
-            if overwrite {
-                ConflictPolicy::Overwrite
-            } else {
-                ConflictPolicy::Preserve
-            },
+            (
+                if overwrite {
+                    ConflictPolicy::Overwrite
+                } else {
+                    ConflictPolicy::Preserve
+                },
+                &|| Ok(()),
+            ),
         )?;
         if desired.is_none() && read_records(store)?.get(client).is_some() {
             return Err(format!("{client} conflict: owned configuration is missing"));
@@ -1010,6 +1013,52 @@ mod writer {
         })
     }
 
+    pub(crate) fn reconcile_aside_profile(
+        accounts: &crate::aside_profiles::Accounts,
+        scope: &crate::aside_profiles::Scope<'_>,
+        desired: Option<&crate::client_export::ProviderDocument>,
+        overwrite: bool,
+        recovery: Option<&crate::client_export::ProviderDocument>,
+    ) -> Result<Value, String> {
+        let path = &scope.profile.catalog;
+        scope.boundary.verify(accounts, scope.profile)?;
+        let _writer = WriterLock::acquire(path)?;
+        let verify_store = scope.pin_store()?;
+        let verify = || {
+            verify_store()?;
+            scope.boundary.verify(accounts, scope.profile)
+        };
+        let write = |provider: Option<&crate::client_export::ProviderDocument>, policy| {
+            write_provider_maps(
+                "aside",
+                provider,
+                &scope.store,
+                path,
+                provider.map_or(&Value::Null, |p| &p.config),
+                provider.is_some(),
+                (policy, &verify),
+            )
+        };
+        let result = match write(
+            desired,
+            if overwrite {
+                ConflictPolicy::Overwrite
+            } else {
+                ConflictPolicy::Preserve
+            },
+        ) {
+            Err(message) if message == "aside conflict: foreign-edit" && recovery.is_some() => {
+                write(recovery, ConflictPolicy::RecoverOwned)?;
+                write(None, ConflictPolicy::Preserve)
+            }
+            result => result,
+        }?;
+        if desired.is_none() && read_records(&scope.store)?.get("aside").is_some() {
+            return Err("aside conflict: owned configuration is missing".into());
+        }
+        Ok(result)
+    }
+
     fn mutate(dir: &Path, path: &Path, desired: &Value, enabled: bool) -> Result<Value, String> {
         write_contribution(dir, path, desired, enabled, ConflictPolicy::Preserve)
     }
@@ -1020,7 +1069,15 @@ mod writer {
         enabled: bool,
         policy: ConflictPolicy,
     ) -> Result<Value, String> {
-        write_provider_maps("opencode", None, dir, path, desired, enabled, policy)
+        write_provider_maps(
+            "opencode",
+            None,
+            dir,
+            path,
+            desired,
+            enabled,
+            (policy, &|| Ok(())),
+        )
     }
 
     fn lock_dsh(path: &Path) -> Result<(WriterLock, Option<WriterLock>), String> {
@@ -1040,8 +1097,9 @@ mod writer {
         path: &Path,
         desired: &Value,
         enabled: bool,
-        policy: ConflictPolicy,
+        (policy, verify): (ConflictPolicy, &dyn Fn() -> Result<(), String>),
     ) -> Result<Value, String> {
+        verify()?;
         if client == "t3code" && enabled {
             crate::client_export::validate_t3code(
                 dir.parent().ok_or("missing OpenCodex home")?,
@@ -1662,6 +1720,12 @@ mod writer {
                 }
             }
         }
+        if enabled && client == "aside" {
+            *source
+                .object_child("providers")?
+                .object_child("opencodex")? =
+                crate::aside_profiles::ordered_provider(&desired["providers"]["opencodex"]);
+        }
         if enabled && matches!(client, "qoder" | "qoder-cn") {
             *source
                 .object_child("providers")?
@@ -1740,17 +1804,20 @@ mod writer {
         if enabled && let Some(mode) = model_names {
             record["modelNames"] = mode.into();
         }
-        commit_provider_change(
+        commit_provider_change_checked(
             client,
             dir,
             path,
             before.as_deref(),
             prior,
             state,
-            ProviderChange {
-                bytes: next,
-                record,
-            },
+            (
+                ProviderChange {
+                    bytes: next,
+                    record,
+                },
+                verify,
+            ),
         )
     }
 
@@ -1761,7 +1828,27 @@ mod writer {
         before: Option<&[u8]>,
         prior: Option<&Value>,
         state: &str,
-        mut change: ProviderChange,
+        change: ProviderChange,
+    ) -> Result<Value, String> {
+        commit_provider_change_checked(
+            client,
+            dir,
+            path,
+            before,
+            prior,
+            state,
+            (change, &|| Ok(())),
+        )
+    }
+
+    fn commit_provider_change_checked(
+        client: &str,
+        dir: &Path,
+        path: &Path,
+        before: Option<&[u8]>,
+        prior: Option<&Value>,
+        state: &str,
+        (mut change, verify): (ProviderChange, &dyn Fn() -> Result<(), String>),
     ) -> Result<Value, String> {
         let enabled = !change.record.is_null();
         let op = uuid()?;
@@ -1796,7 +1883,7 @@ mod writer {
             before,
             Some(&change.bytes),
             entry,
-            change.record,
+            (change.record, verify),
         )?;
         Ok(
             json!({"client":client,"changed":true,"state":if enabled{"current"}else{"absent"},"opId":op}),
@@ -1810,8 +1897,9 @@ mod writer {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
         entry: Value,
-        record: Value,
+        (record, verify): (Value, &dyn Fn() -> Result<(), String>),
     ) -> Result<(), String> {
+        verify()?;
         let id = entry["opId"].as_str().ok_or("missing operation identity")?;
         let mut tx = json!({"version":1,"entry":entry,"before":digest(before),"after":digest(after),"record":record});
         let cline_pair = if client == "cline" {
@@ -1831,6 +1919,7 @@ mod writer {
             platform::write_private_atomic(&dir.join("snapshots").join(client).join(id), bytes)?;
         }
         let unchanged = || {
+            verify()?;
             if client == "dsh" {
                 let target = dsh::Target::discover()?;
                 target.bound(path)?;
@@ -2064,7 +2153,9 @@ mod writer {
         id: &str,
         confirm: bool,
         invalidate: impl FnOnce() -> Result<(), String>,
+        verify: &dyn Fn() -> Result<(), String>,
     ) -> Result<Value, String> {
+        verify()?;
         recover_stock_cline(client, dir, path)?;
         if let Some(bytes) = optional_bytes(&dir.join(format!("native-{client}-pending.json")))? {
             finish(client, dir, path, &Document::parse(&bytes)?.value())?;
@@ -2090,6 +2181,7 @@ mod writer {
                     | "kimi"
                     | "droid"
                     | "dsh"
+                    | "aside"
             ))
             && records.as_object().unwrap().iter().any(|(other, r)| {
                 other != client && r["configPath"].as_str().map(Path::new) == Some(path)
@@ -2105,6 +2197,7 @@ mod writer {
                 && (!valid_owner(client, record)
                     || record["configPath"].as_str().map(Path::new) != Some(path)
                     || (client == "opencode" && paths(record, &MAPS).is_none())
+                    || (client == "aside" && paths(record, &["providers"]).is_none())
                     || (client == "cline" && !cline::valid_paths(record))
                     || (client == "openclaw" && !openclaw::valid_paths(record))
                     || (client == "raycast" && !raycast::valid_paths(record))
@@ -2145,14 +2238,32 @@ mod writer {
             before.as_deref(),
             after.as_deref(),
             entry,
-            row["priorRecord"].clone(),
+            (row["priorRecord"].clone(), verify),
         )?;
         Ok(json!({"ok":true,"changed":true,"clientId":client,"opId":op}))
     }
-    pub(crate) fn restore(home: &Path, id: &str, confirm: bool) -> Result<Value, String> {
+    pub(crate) fn restore(
+        home: &Path,
+        id: &str,
+        confirm: bool,
+        profile: Option<u64>,
+    ) -> Result<Value, String> {
         let connection = HomeRead::open(home)?;
         let store = home.join("integrations");
-        let row = find_operation(&store, id)?;
+        let row = match find_operation(&store, id) {
+            Ok(row) if row["clientId"] != "aside" && profile.is_none() => row,
+            Ok(row) if row["clientId"] != "aside" => {
+                return Err("--profile is only for Aside".into());
+            }
+            Ok(_) => return restore_aside(home, id, confirm, profile, &connection),
+            Err(e)
+                if e == "unknown integration operation"
+                    || !store.join("journal.jsonl").exists() =>
+            {
+                return restore_aside(home, id, confirm, profile, &connection);
+            }
+            Err(e) => return Err(e),
+        };
         let client = row["clientId"]
             .as_str()
             .ok_or("missing integration client")?;
@@ -2185,9 +2296,117 @@ mod writer {
         let _lifecycle = MutationLock::lifecycle()?;
         let _config = MutationLock::config(home)?;
         connection.verify()?;
-        restore_locked(client, &store, &path, id, confirm, || {
-            route_intent::invalidate_client(home, connection.link_id(), client)
-        })
+        restore_locked(
+            client,
+            &store,
+            &path,
+            id,
+            confirm,
+            || route_intent::invalidate_client(home, connection.link_id(), client),
+            &|| Ok(()),
+        )
+    }
+
+    fn restore_aside(
+        home: &Path,
+        id: &str,
+        confirm: bool,
+        profile: Option<u64>,
+        connection: &HomeRead<'_>,
+    ) -> Result<Value, String> {
+        let _apply = MutationLock::link_apply(home)?;
+        let accounts = crate::aside_profiles::Accounts::load()?;
+        let scopes = accounts.scopes(home)?;
+        let mut operation = None;
+        for scope in &scopes {
+            if let Some(row) = journal_rows(&scope.store, Some("aside"), usize::MAX)?
+                .into_iter()
+                .find(|row| row["opId"] == id)
+                && (row["configPath"].as_str().map(Path::new) != Some(&scope.profile.catalog)
+                    || operation.replace(scope).is_some())
+            {
+                return Err("ambiguous Aside operation target".into());
+            }
+        }
+        let scope = operation
+            .filter(|scope| profile.is_none_or(|n| n == scope.profile.id))
+            .ok_or("unknown Aside operation for this account")?;
+        if !scope.boundary.installed() {
+            return Err("Aside account directory is missing".into());
+        }
+        scope.boundary.verify(&accounts, scope.profile)?;
+        let path = &scope.profile.catalog;
+        let _writer = WriterLock::acquire(path)?;
+        let _lifecycle = MutationLock::lifecycle()?;
+        let _config = MutationLock::config(home)?;
+        let verify_store = scope.pin_store()?;
+        let verify = || {
+            connection.verify()?;
+            verify_store()?;
+            scope.boundary.verify(&accounts, scope.profile)
+        };
+        let mut result = restore_locked(
+            "aside",
+            &scope.store,
+            path,
+            id,
+            confirm,
+            || route_intent::invalidate_client(home, connection.link_id(), "aside"),
+            &verify,
+        )?;
+        result["profileId"] = scope.profile.id.into();
+        Ok(result)
+    }
+
+    pub(crate) fn aside_status(home: &Path, profile: Option<u64>) -> Result<Value, String> {
+        let connection = HomeRead::open(home)?;
+        let accounts = crate::aside_profiles::Accounts::load()?;
+        let scopes = accounts.scopes(home)?;
+        let models = crate::model_roster::fetch(&connection)?
+            .iter()
+            .map(|m| m.export())
+            .collect::<Vec<_>>();
+        let desired = crate::client_export::provider_config(home, "aside", &models, None)?;
+        let mut rows = Vec::new();
+        for scope in scopes
+            .iter()
+            .filter(|scope| profile.is_none_or(|n| n == scope.profile.id))
+        {
+            scope.boundary.verify(&accounts, scope.profile)?;
+            let path = &scope.profile.catalog;
+            let records = read_records(&scope.store)?;
+            let record = records.get("aside");
+            let observed = optional_bytes(path)?;
+            let (state, reason) = match observed.as_deref().map(Document::parse).transpose() {
+                Ok(None) => ("absent", None),
+                Ok(Some(doc)) => classify(
+                    "aside",
+                    &["providers"],
+                    observed.as_deref(),
+                    &doc,
+                    record,
+                    &desired.config,
+                    path,
+                ),
+                Err(_) => ("unsafe", Some("invalid-json")),
+            };
+            let mut row = json!({"clientId":"aside","profileId":scope.profile.id,
+                "current":scope.profile.id == accounts.current, "configPath":path,
+                "installed":scope.boundary.installed(),"state":state});
+            if let Some(reason) = reason {
+                row["reason"] = reason.into();
+            }
+            if let Some(record) = record {
+                row["lastOpId"] = record["opId"].clone();
+                row["appliedAt"] = record["appliedAt"].clone();
+            }
+            rows.push(row);
+        }
+        connection.verify()?;
+        if profile.is_some() {
+            return rows.pop().ok_or("Aside profile is not registered".into());
+        }
+        Ok(json!({"clientId":"aside","profiles":rows}))
     }
 
     fn needs_cleanup(store: &Path) -> Result<bool, String> {
@@ -2246,7 +2465,7 @@ mod writer {
             &path,
             &desired.config,
             true,
-            ConflictPolicy::RecoverOwned,
+            (ConflictPolicy::RecoverOwned, &|| Ok(())),
         )?;
         disable_provider_file(&store, client)
     }
@@ -2471,8 +2690,17 @@ mod writer {
     ) -> Result<(), String> {
         let policy = route_intent::load_policy(home, connection, Some(client))?;
         let enabled = policy.enabled(client);
-        let path = provider_path(&home.join("integrations"), client)?;
-        let installed = crate::route_installation::installed(client);
+        let aside = client == "aside";
+        let path = if aside {
+            None
+        } else {
+            Some(provider_path(&home.join("integrations"), client)?)
+        };
+        let installed = if aside {
+            crate::aside_profiles::root()?.is_dir()
+        } else {
+            crate::route_installation::installed(client)
+        };
         let runtime = crate::catalog_sync::runtime(home, connection.listen_port)?;
         let models = if enabled && installed {
             Some(
@@ -2494,7 +2722,7 @@ mod writer {
         if crate::catalog_sync::runtime(home, connection.listen_port)? != runtime {
             return Err("client runtime changed during route apply".into());
         }
-        if crate::route_installation::installed(client) != installed {
+        if !aside && crate::route_installation::installed(client) != installed {
             return Err(format!("{client} installation changed before apply"));
         }
         let desired = models
@@ -2512,6 +2740,33 @@ mod writer {
             &read_records(&store)?,
             models,
         )?;
+        if aside {
+            // A missing app needs no roster, but must report not_installed rather than stale.
+            let selection = policy.aside_accounts();
+            let result = crate::aside_profiles::apply(
+                home,
+                enabled,
+                selection,
+                receipt.model_roster().or((!installed).then_some(&[])),
+                false,
+                false,
+            );
+            let outcome =
+                result.unwrap_or_else(|message| json!({"outcome":"failed","message":message}));
+            receipt.finish_aside(&outcome)?;
+            return if matches!(
+                outcome["outcome"].as_str(),
+                Some("current" | "not_installed")
+            ) {
+                Ok(())
+            } else {
+                Err(outcome["message"]
+                    .as_str()
+                    .unwrap_or("Aside route apply did not finish")
+                    .to_owned())
+            };
+        }
+        let path = path.ok_or("missing integration path")?;
         if enabled && !installed {
             if crate::route_installation::missing(client).is_none() {
                 receipt.finish_message(
@@ -2699,8 +2954,12 @@ mod writer {
                 d,
                 json!({"provider":{"mine":{"id":1}},"model":"mine/model","extra":true})
             );
-            assert!(restore_locked("opencode", &store, &path, op, false, || Ok(())).is_err());
-            let restore = restore_locked("opencode", &store, &path, op, true, || Ok(())).unwrap();
+            assert!(
+                restore_locked("opencode", &store, &path, op, false, || Ok(()), &|| Ok(()))
+                    .is_err()
+            );
+            let restore =
+                restore_locked("opencode", &store, &path, op, true, || Ok(()), &|| Ok(())).unwrap();
             assert_eq!(fs::read(&path).unwrap(), original);
             restore_locked(
                 "opencode",
@@ -2709,6 +2968,7 @@ mod writer {
                 restore["opId"].as_str().unwrap(),
                 false,
                 || Ok(()),
+                &|| Ok(()),
             )
             .unwrap();
             assert_eq!(
@@ -2721,7 +2981,8 @@ mod writer {
 }
 #[cfg(unix)]
 pub(crate) use writer::{
-    apply_policy, disable_owned, disable_provider_file, disconnect_provider, journal_rows,
-    read_records, reconcile, reconcile_bound, reconcile_provider_bound, reconcile_provider_file,
-    restore, restore_provider_standalone, restore_standalone, valid_owner, with_target_lock,
+    apply_policy, aside_status, disable_owned, disable_provider_file, disconnect_provider,
+    journal_rows, read_records, reconcile, reconcile_aside_profile, reconcile_bound,
+    reconcile_provider_bound, reconcile_provider_file, restore, restore_provider_standalone,
+    restore_standalone, valid_owner, with_target_lock,
 };

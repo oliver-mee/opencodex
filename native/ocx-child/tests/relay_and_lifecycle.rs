@@ -1051,6 +1051,49 @@ fn managed_sync_applies_routes_and_drains_the_runtime() {
     }
     compare_stock();
     assert!(missing_apps["appliedRouteIntentDigest"].is_null());
+    let aside_root = home.join(".aside");
+    let aside_first = aside_root.join("u/0/models.json");
+    let aside_second = aside_root.join("u/3/models.json");
+    for path in [&aside_first, &aside_second] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, r#"{"providers":{"personal":{"keep":true}}}"#).unwrap();
+    }
+    fs::write(aside_root.join("accounts.json"),
+        r#"{"currentAccountId":0,"accounts":[{"id":0,"userId":"fixture-a"},{"id":3,"userId":"fixture-b"}]}"#
+    ).unwrap();
+    *server.state.aside_accounts.lock().unwrap() = Some(serde_json::json!(["fixture-b"]));
+    let selected = resync();
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    assert_eq!(
+        outcome(&read(receipt_path.clone()), "aside")["target"],
+        "u3"
+    );
+    assert!(read(aside_first.clone())["providers"]["opencodex"].is_null());
+    assert!(read(aside_second.clone())["providers"]["opencodex"].is_object());
+    *server.state.aside_accounts.lock().unwrap() = Some("none".into());
+    assert!(resync().status.success());
+    assert!(
+        outcome(&read(receipt_path.clone()), "aside")
+            .get("target")
+            .is_none()
+    );
+    for path in [&aside_first, &aside_second] {
+        assert_eq!(
+            read(path.clone()),
+            serde_json::json!({"providers":{"personal":{"keep":true}}})
+        );
+    }
+    *server.state.aside_accounts.lock().unwrap() = Some(serde_json::json!(["fixture-unknown"]));
+    assert!(resync().status.success());
+    let unknown = outcome(&read(receipt_path.clone()), "aside");
+    assert_eq!(unknown["outcome"], "not_installed");
+    assert!(unknown.get("target").is_none());
+    fs::remove_dir_all(aside_root).unwrap();
+    *server.state.aside_accounts.lock().unwrap() = None;
     fs::create_dir(home.join(".pi")).unwrap();
     fs::create_dir_all(home.join(".t3/bin")).unwrap();
     let installed = resync();

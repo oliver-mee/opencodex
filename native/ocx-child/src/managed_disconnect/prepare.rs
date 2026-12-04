@@ -38,6 +38,7 @@ fn no_owned_routes(home: &Path, client: &Value, port: Option<u16>) -> Result<(),
             Some("codex" | "claude") => (),
             Some(id) if never_applied && records.get(id).is_some() => (),
             Some("opencode") => crate::opencode_integration::verify_absent()?,
+            Some("aside") => crate::aside_profiles::verify_absent()?,
             Some("droid") => crate::opencode_integration::verify_droid_absent(
                 port.ok_or("missing local port for Factory Droid route verification")?,
             )?,
