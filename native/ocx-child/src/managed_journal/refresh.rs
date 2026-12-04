@@ -1,7 +1,7 @@
 //! Update Home-owned settings on the current files. A field-level update must never
 //! turn the latest user-edited config into a whole-file restore witness.
 use super::{
-    enable::{check_route, check_toml},
+    enable::{CatalogBinding, check_route, check_toml},
     read_owned,
 };
 use crate::{
@@ -273,7 +273,7 @@ pub(super) fn apply(
         previous.as_bytes(),
         &j,
         &endpoint,
-        &catalog,
+        CatalogBinding::Existing(&catalog),
         settings,
     )
     .is_ok()
@@ -285,7 +285,7 @@ pub(super) fn apply(
         previous.as_bytes(),
         &j,
         &endpoint,
-        &catalog,
+        CatalogBinding::Existing(&catalog),
     )?;
     let mut next = current.clone();
     if settings.fast_mode.is_some() {
@@ -382,7 +382,7 @@ pub(super) fn apply(
         generated.as_bytes(),
         &final_j,
         &endpoint,
-        &catalog,
+        CatalogBinding::Existing(&catalog),
         settings,
     )?;
     j[PENDING] = json!(p);

@@ -1,5 +1,8 @@
 //! Capture standalone bytes before the first persistent Link injection.
-use super::{enable::check_toml, read_owned};
+use super::{
+    enable::{CatalogBinding, check_toml},
+    read_owned,
+};
 use crate::{
     catalog_sync, codex_settings::HomeCodexSettings, config_write_lock::ConfigWriteLock,
     managed_link::HomeRead, platform, toml_surgeon,
@@ -235,12 +238,17 @@ pub(crate) fn prepare(
     j["nativeInitialPending"] = json!(true);
     j["nativePriorConfigHash"] = json!(before_hash);
     j["nativePriorProfileHash"] = json!(before_profile_hash);
+    let binding = match std::fs::symlink_metadata(&catalog) {
+        Ok(_) => CatalogBinding::Existing(&catalog),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CatalogBinding::Prepared,
+        Err(error) => return Err(error.to_string()),
+    };
     check_toml(
         next.as_bytes(),
         profile.as_bytes(),
         &j,
         &endpoint,
-        &catalog,
+        binding,
         settings,
     )?;
     let pending = serde_json::to_vec(&j).unwrap();

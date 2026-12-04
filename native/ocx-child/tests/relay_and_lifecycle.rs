@@ -5436,6 +5436,7 @@ fn full_client_enrolls_from_stdin_and_preserves_prior_catalog() {
             fs::write(config_path, standalone.to_string()).unwrap();
             fs::write(&main, personal).unwrap();
             fs::write(&profile, personal_profile).unwrap();
+            fs::remove_file(&catalog).unwrap();
         }
         let out = connect(flags);
         assert!(
@@ -5500,7 +5501,15 @@ fn full_client_enrolls_from_stdin_and_preserves_prior_catalog() {
             "{}",
             String::from_utf8_lossy(&status.stderr)
         );
-        assert_eq!(fs::read(&catalog).unwrap(), original);
+        if flags.is_empty() {
+            assert!(
+                !catalog.exists(),
+                "disconnect must restore the missing catalog"
+            );
+            fs::write(&catalog, original).unwrap();
+        } else {
+            assert_eq!(fs::read(&catalog).unwrap(), original);
+        }
         assert!(!home.join("service-api-token").exists());
     }
 

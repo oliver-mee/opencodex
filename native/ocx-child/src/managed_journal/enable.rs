@@ -10,12 +10,18 @@ use serde_json::{Value, json};
 use std::path::Path;
 use toml_edit::Document;
 
+#[derive(Clone, Copy)]
+pub(super) enum CatalogBinding<'a> {
+    Existing(&'a Path),
+    Prepared,
+}
+
 pub(super) fn check_route(
     config: &[u8],
     profile: &[u8],
     j: &Value,
     endpoint: &str,
-    target: &Path,
+    binding: CatalogBinding<'_>,
 ) -> Result<(Document<String>, Document<String>), String> {
     let parse = |bytes: &[u8]| -> Result<Document<String>, String> {
         Document::parse(
@@ -49,12 +55,21 @@ pub(super) fn check_route(
     {
         return Err("Codex provider or fallback profile differs from the connected route".into());
     }
-    for bytes in [config, profile] {
-        if toml_surgeon::config_catalog_reference(std::str::from_utf8(bytes).unwrap(), target)?
-            != Some(toml_surgeon::CatalogPathMatch::Same)
-        {
-            return Err("Codex catalog points to a different file".into());
+    let matches = match binding {
+        CatalogBinding::Existing(target) => {
+            let check = |bytes| {
+                toml_surgeon::config_catalog_reference(std::str::from_utf8(bytes).unwrap(), target)
+                    .map(|resolved| resolved == Some(toml_surgeon::CatalogPathMatch::Same))
+            };
+            check(config)? && check(profile)?
         }
+        // The enrollment transaction will publish this exact file after preflight.
+        CatalogBinding::Prepared => [&main, &fallback].iter().all(|doc| {
+            doc.get("model_catalog_json").and_then(|v| v.as_str()) == Some("opencodex-catalog.json")
+        }),
+    };
+    if !matches {
+        return Err("Codex catalog points to a different file".into());
     }
     Ok((main, fallback))
 }
@@ -64,10 +79,10 @@ pub(super) fn check_toml(
     profile: &[u8],
     j: &Value,
     endpoint: &str,
-    target: &Path,
+    binding: CatalogBinding<'_>,
     settings: &HomeCodexSettings,
 ) -> Result<(), String> {
-    let (main, fallback) = check_route(config, profile, j, endpoint, target)?;
+    let (main, fallback) = check_route(config, profile, j, endpoint, binding)?;
     let feature = |doc: &Document<String>, key: &str| {
         doc.get("features")
             .and_then(|v| v.get(key))
@@ -165,7 +180,15 @@ pub(crate) fn enable_route(
             let config = read(lock.destination())?;
             let profile = read(&profile_path)?;
             let current = j.get("nativeSettingsPending").is_none()
-                && check_toml(&config, &profile, &j, &endpoint, &catalog, &settings).is_ok();
+                && check_toml(
+                    &config,
+                    &profile,
+                    &j,
+                    &endpoint,
+                    CatalogBinding::Existing(&catalog),
+                    &settings,
+                )
+                .is_ok();
             Ok((current, journal, config, profile))
         };
         let (current, mut journal, mut config, mut profile) = snapshot()?;
