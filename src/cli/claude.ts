@@ -39,6 +39,7 @@ import { inspectDesktopFirstParty } from "../claude/desktop-first-party";
 import { isClaudeInterceptProxyUrl, type ClaudeInterceptSettingsState } from "../claude/intercept/settings";
 import { withoutSiblingMarker } from "../codex/sibling-start";
 import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
+import { execNativeChildApp, nativeChildLaunchPort, NATIVE_CHILD_PLACEHOLDER_KEY } from "./native-child-launch";
 
 /**
  * The environment of the detached `ocx start` that `ocx claude` launches (the spawn adds the runtime
@@ -861,7 +862,17 @@ export async function cmdClaude(args: string[]): Promise<number> {
   let forceAvailable: readonly string[] | undefined;
   /** The hub's featured roster on a connected client; undefined means "use local config". */
   let hubRoster: readonly string[] | undefined;
-  if (clientState.kind === "connected") {
+  let childPort: number | undefined;
+  try {
+    childPort = await nativeChildLaunchPort();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+  if (childPort !== undefined) {
+    route = { baseUrl: `http://127.0.0.1:${childPort}`, admissionToken: NATIVE_CHILD_PLACEHOLDER_KEY };
+    contextWindows = readConnectedClaudeContextWindows();
+  } else if (clientState.kind === "connected") {
     if (tokenState?.kind !== "present") return 1;
     route = { baseUrl: clientState.value.serverUrl, admissionToken: tokenState.token };
     contextWindows = readConnectedClaudeContextWindows();
@@ -926,6 +937,7 @@ export async function cmdClaude(args: string[]): Promise<number> {
   const launch = withClaudeContextSettings(args, env, config, contextWindows, process.env, {
     selectors: gateway?.models.map(model => model.id) ?? [],
   });
+  if (childPort !== undefined) return execNativeChildApp("claude", launch.args, launch.env);
   return spawnClaude(launch.args, launch.env);
 }
 

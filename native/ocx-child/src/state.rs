@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -174,9 +175,16 @@ pub fn read_verified_link_key(
     path: &Path,
     expected_fingerprint: &str,
 ) -> Result<SecretBytes, String> {
-    reject_symlink(path)?;
-    let raw = fs::read(path).map_err(|e| format!("link key unavailable: {e}"))?;
+    const MAX_BYTES: u64 = 4096;
+    let mut raw = Vec::new();
+    let read = crate::platform::open_regular_key_file(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut raw);
     let secret = SecretBytes::new(raw);
+    read.map_err(|_| "link key could not be read".to_owned())?;
+    if secret.as_slice().len() > MAX_BYTES as usize {
+        return Err("link key is too large".to_owned());
+    }
     let text = std::str::from_utf8(secret.as_slice())
         .map_err(|_| "link key invalid utf8".to_owned())?
         .trim();

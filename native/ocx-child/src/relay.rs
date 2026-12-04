@@ -24,11 +24,13 @@ use crate::relay_auth::{
     create_relay_challenge, is_valid_connection_generation, relay_proof_matches,
 };
 use crate::routes::{RelayAuthKind, RouteDecision, classify_child_ingress};
-use crate::state::{ChildPaths, StateReadOutcome, read_child_state, read_verified_link_key};
+use crate::state::{
+    ChildPaths, ChildStateV1, StateReadOutcome, read_child_state, read_verified_link_key,
+};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Whole-request bound for one-shot Home calls made by lifecycle commands.
-const FETCH_DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 /// Whole-request bound for a parity report; per-read timeouts alone never end a trickle.
 const PARITY_DEADLINE: Duration = Duration::from_secs(10);
 const FETCH_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -49,12 +51,15 @@ const PEER_FEATURES: &str = "relay-auth/2,link-management-relay,link-peer-report
 pub enum UpstreamError {
     HomeUnreachable(String),
     RelayAuthFailed(String),
+    RelayAuthTimedOut,
     ResponseHeadersTooLarge,
     ResponseBodyTooLarge,
     BadUpstreamResponse(String),
 }
 
 pub struct RelayCredentials {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub tunnel: Option<Arc<dyn crate::ssh_tunnel::Connector>>,
     pub api_key_id: String,
     pub link_id: String,
     pub token_fingerprint: String,
@@ -219,6 +224,8 @@ pub struct AuthenticatedUpstream {
     pub connection_generation: Option<String>,
     /// Whether this very answer named the link WebSocket as on (verified; link_ws_advert).
     pub link_ws_on: bool,
+    request_zstd: bool,
+    preflight_seq: u64,
 }
 
 fn url_encode_component(s: &str) -> String {
@@ -251,6 +258,31 @@ pub fn open_authenticated_upstream(
     )
 }
 
+/// Only a timed-out credential-free challenge may be retried. Each attempt gets its own
+/// socket and nonce, and an invalid proof is returned without retry.
+fn open_upload_upstream(
+    tunnel_port: u16,
+    creds: &RelayCredentials,
+) -> Result<AuthenticatedUpstream, UpstreamError> {
+    let attempt = || {
+        open_authenticated_upstream_with(
+            tunnel_port,
+            creds,
+            false,
+            RequestLimits {
+                deadline: Some(Instant::now() + AUTH_TIMEOUT),
+                cancel: None,
+            },
+        )
+    };
+    let mut upstream = match attempt() {
+        Err(UpstreamError::RelayAuthTimedOut) => attempt()?,
+        result => result?,
+    };
+    upstream.reader.get_mut().deadline = None;
+    Ok(upstream)
+}
+
 /// The Home leg of a link WebSocket (link_ws.rs): a data preflight on one connection, bounded by one
 /// setup deadline and cancellable by stop.
 pub(crate) fn open_link_ws_upstream(
@@ -273,7 +305,15 @@ fn open_authenticated_upstream_with(
     } else {
         AUTH_TIMEOUT
     };
-    let stream = TcpStream::connect_timeout(&addr, limits.remaining(connect_cap)?)
+    let timeout = limits.remaining(connect_cap)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let connection = match &creds.tunnel {
+        Some(supervisor) => supervisor.connect(Instant::now() + timeout),
+        None => TcpStream::connect_timeout(&addr, timeout),
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let connection = TcpStream::connect_timeout(&addr, timeout);
+    let stream = connection
         .map_err(|e| UpstreamError::HomeUnreachable(format!("tunnel connect failed: {e}")))?;
     if let Some(cancel) = limits.cancel {
         cancel.register(&stream)?;
@@ -327,6 +367,7 @@ fn open_authenticated_upstream_with(
             UpstreamError::HomeUnreachable("tunnel closed during preflight".to_owned())
         }
         FramingError::HeadersTooLarge => UpstreamError::ResponseHeadersTooLarge,
+        FramingError::ReadTimedOut => UpstreamError::RelayAuthTimedOut,
         _ => UpstreamError::RelayAuthFailed("malformed preflight response".to_owned()),
     })?;
     if resp.status != 204 {
@@ -388,6 +429,8 @@ fn open_authenticated_upstream_with(
         nonce: challenge.nonce,
         connection_generation: verified_gen,
         link_ws_on,
+        request_zstd: crate::request_compression::advertised(&resp.headers),
+        preflight_seq,
     })
 }
 
@@ -412,6 +455,8 @@ pub(crate) fn token_request_head(
     SecretBytes::new(head)
 }
 
+pub(crate) const HOME_SETTINGS_PATH: &str = "/v1/link-management/codex-settings";
+
 pub fn fetch_home_authenticated(
     tunnel_port: u16,
     creds: &RelayCredentials,
@@ -421,8 +466,19 @@ pub fn fetch_home_authenticated(
     body: Option<(&str, &[u8])>,
     max_bytes: u64,
 ) -> Result<(HttpResponseHead, Vec<u8>, Option<String>), UpstreamError> {
+    let timeout = if method == "GET"
+        && matches!(
+            target,
+            crate::routes::CLAUDE_GATEWAY_MODELS | "/v1/hub-state"
+        ) {
+        Duration::from_secs(3)
+    } else if method == "GET" && target == HOME_SETTINGS_PATH {
+        Duration::from_secs(10)
+    } else {
+        FETCH_DEADLINE
+    };
     let limits = RequestLimits {
-        deadline: Some(Instant::now() + FETCH_DEADLINE),
+        deadline: Some(Instant::now() + timeout),
         cancel: None,
     };
     fetch_home_with_limits(
@@ -438,7 +494,7 @@ pub fn fetch_home_authenticated(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_home_with_limits(
+pub(crate) fn fetch_home_with_limits(
     tunnel_port: u16,
     creds: &RelayCredentials,
     method: &str,
@@ -487,6 +543,13 @@ fn fetch_home_inner(
         upstream.nonce
     );
     let mut after = String::new();
+    let settings = method == "GET" && target == HOME_SETTINGS_PATH;
+    if settings {
+        after.push_str("Accept: application/json\r\n");
+    }
+    if method == "GET" && target == crate::routes::CLAUDE_GATEWAY_MODELS {
+        after.push_str("anthropic-version: 2023-06-01\r\n");
+    }
     if let Some((ct, payload)) = body {
         after.push_str(&format!(
             "Content-Type: {ct}\r\nContent-Length: {}\r\n",
@@ -514,6 +577,9 @@ fn fetch_home_inner(
         FramingError::HeadersTooLarge => UpstreamError::ResponseHeadersTooLarge,
         _ => UpstreamError::HomeUnreachable("failed reading Home response head".to_owned()),
     })?;
+    if settings && !(200..300).contains(&resp_head.status) {
+        return Ok((resp_head, Vec::new(), upstream.connection_generation));
+    }
     let framing = response_framing(resp_head.status, method, &resp_head.headers)
         .map_err(|_| UpstreamError::BadUpstreamResponse("invalid response framing".to_owned()))?;
     let resp_body = read_bounded_body(&mut upstream.reader, framing, max_bytes).map_err(|e| {
@@ -540,7 +606,14 @@ fn post_parity_with(
     report: &LinkChildParityReport,
     cancel: Option<&CancelSlot>,
 ) -> Result<u16, String> {
-    let json_bytes = report.to_bounded_json()?;
+    post_parity_bytes(tunnel_port, creds, &report.to_bounded_json()?, cancel)
+}
+fn post_parity_bytes(
+    tunnel_port: u16,
+    creds: &RelayCredentials,
+    json_bytes: &[u8],
+    cancel: Option<&CancelSlot>,
+) -> Result<u16, String> {
     let limits = RequestLimits {
         deadline: Some(Instant::now() + PARITY_DEADLINE),
         cancel,
@@ -551,7 +624,7 @@ fn post_parity_with(
         "POST",
         "/v1/link-management/child-parity",
         RelayAuthKind::Bearer,
-        Some(("application/json", &json_bytes)),
+        Some(("application/json", json_bytes)),
         1024,
         limits,
     )
@@ -560,14 +633,16 @@ fn post_parity_with(
 }
 
 struct SharedServerState {
-    paths: ChildPaths,
+    backing: RelayBacking,
     listen_port: u16,
     started_instant: Instant,
     started_at_ms: u64,
     started_at_iso: String,
     stop_flag: AtomicBool,
+    drain_workers: AtomicBool,
     stop_cv: (Mutex<bool>, Condvar),
     last_generation: Mutex<Option<String>>,
+    compression_peer: Mutex<Option<(u64, String, u16, bool)>>,
     /// False until the lifecycle parent commits this generation; only `/healthz` is
     /// answered before that.
     committed: Arc<AtomicBool>,
@@ -575,20 +650,176 @@ struct SharedServerState {
     parity_cancel: CancelSlot,
 }
 
-impl SharedServerState {
-    fn load_live_creds(&self) -> Result<RelayCredentials, &'static str> {
-        let state = match read_child_state(&self.paths.state_file) {
-            StateReadOutcome::Valid(s) => s,
-            _ => return Err("link_credential_unavailable"),
-        };
-        let raw_token = read_verified_link_key(&self.paths.key_file, &state.token_fingerprint)
+enum RelayBacking {
+    #[cfg(unix)]
+    Standalone {
+        home: std::path::PathBuf,
+        secret: String,
+        generation: String,
+    },
+    Ephemeral(ChildPaths),
+    Managed {
+        handoff: ManagedLinkHandoff,
+        token_path: std::path::PathBuf,
+        #[cfg(unix)]
+        fence: Option<Arc<crate::managed_link::fence::Fence>>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        supervisor: Option<Arc<crate::ssh_tunnel::supervisor::Supervisor>>,
+    },
+}
+
+/// A short-lived owner sends this over stdin. Link credentials stay in the existing
+/// owner-only service token file, never in the handoff, argv, or a new copy on disk.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ManagedLinkHandoff {
+    pub(crate) schema: String,
+    pub(crate) generation: String,
+    pub(crate) listen_port: u16,
+    pub(crate) tunnel_port: u16,
+    pub(crate) link_id: String,
+    pub(crate) api_key_id: String,
+    pub(crate) token_fingerprint: String,
+}
+
+impl ManagedLinkHandoff {
+    fn target(&self, token_path: &std::path::Path) -> Result<RelayTarget, &'static str> {
+        let raw_token = read_verified_link_key(token_path, &self.token_fingerprint)
             .map_err(|_| "link_credential_unavailable")?;
-        Ok(RelayCredentials {
-            api_key_id: state.api_key_id,
-            link_id: state.link_id,
-            token_fingerprint: state.token_fingerprint,
-            raw_token,
+        Ok(RelayTarget {
+            tunnel_port: self.tunnel_port,
+            creds: RelayCredentials {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                tunnel: None,
+                api_key_id: self.api_key_id.clone(),
+                link_id: self.link_id.clone(),
+                token_fingerprint: self.token_fingerprint.clone(),
+                raw_token,
+            },
         })
+    }
+}
+
+struct RelayTarget {
+    tunnel_port: u16,
+    creds: RelayCredentials,
+}
+
+fn ephemeral_target(paths: &ChildPaths, state: &ChildStateV1) -> Result<RelayTarget, &'static str> {
+    let raw_token = read_verified_link_key(&paths.key_file, &state.token_fingerprint)
+        .map_err(|_| "link_credential_unavailable")?;
+    Ok(RelayTarget {
+        tunnel_port: state.tunnel_port,
+        creds: RelayCredentials {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tunnel: None,
+            api_key_id: state.api_key_id.clone(),
+            link_id: state.link_id.clone(),
+            token_fingerprint: state.token_fingerprint.clone(),
+            raw_token,
+        },
+    })
+}
+
+impl SharedServerState {
+    fn observe_compression(
+        &self,
+        up: &AuthenticatedUpstream,
+        creds: &RelayCredentials,
+        port: u16,
+    ) -> bool {
+        let Ok(mut last) = self.compression_peer.lock() else {
+            return false;
+        };
+        let previous = last.as_ref().is_some_and(|(_, fingerprint, p, supported)| {
+            fingerprint == &creds.token_fingerprint && *p == port && *supported
+        });
+        if last
+            .as_ref()
+            .is_none_or(|(seq, ..)| up.preflight_seq > *seq)
+        {
+            *last = Some((
+                up.preflight_seq,
+                creds.token_fingerprint.clone(),
+                port,
+                up.request_zstd,
+            ));
+        }
+        previous && up.request_zstd
+    }
+
+    #[cfg(unix)]
+    fn native_owner(&self) -> Option<(&std::path::Path, &str, &str)> {
+        match &self.backing {
+            RelayBacking::Standalone {
+                home,
+                secret,
+                generation,
+            } => Some((home, secret, generation)),
+            RelayBacking::Managed {
+                handoff,
+                token_path,
+                fence: Some(fence),
+                ..
+            } => Some((token_path.parent()?, &fence.secret, &handoff.generation)),
+            _ => None,
+        }
+    }
+
+    fn load_live_target(&self) -> Result<RelayTarget, &'static str> {
+        match &self.backing {
+            #[cfg(unix)]
+            RelayBacking::Standalone { .. } => Err("client_not_connected"),
+            RelayBacking::Ephemeral(paths) => match read_child_state(&paths.state_file) {
+                StateReadOutcome::Valid(state) => ephemeral_target(paths, &state),
+                _ => Err("link_credential_unavailable"),
+            },
+            RelayBacking::Managed {
+                handoff,
+                token_path,
+                #[cfg(unix)]
+                fence,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                supervisor,
+            } => {
+                #[cfg(unix)]
+                if let Some(fence) = fence {
+                    fence.check(token_path.parent().ok_or("client_state_changed")?, handoff)?;
+                }
+                let target = handoff.target(token_path)?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let target = {
+                    let mut target = target;
+                    target.creds.tunnel = supervisor
+                        .as_ref()
+                        .map(|s| s.clone() as Arc<dyn crate::ssh_tunnel::Connector>);
+                    target
+                };
+                Ok(target)
+            }
+        }
+    }
+
+    fn shutdown_secret(&self) -> Option<crate::platform::SecretString> {
+        match &self.backing {
+            RelayBacking::Ephemeral(paths) => match read_child_state(&paths.state_file) {
+                StateReadOutcome::Valid(st) => Some(st.shutdown_secret.clone()),
+                _ => None,
+            },
+            #[cfg(unix)]
+            _ => {
+                let (home, secret, generation) = self.native_owner()?;
+                crate::runtime_health::belongs_to(
+                    &home.join("runtime-port.json"),
+                    std::process::id(),
+                    secret,
+                    generation,
+                )
+                .then(|| crate::runtime_health::shutdown_key(secret))
+            }
+            #[cfg(not(unix))]
+            _ => None,
+        }
     }
 
     fn signal_shutdown(&self) {
@@ -643,6 +874,140 @@ pub fn serve_foreground_lifecycle(
     serve_foreground_inner(paths, listen_port, Some((generation, committed)))
 }
 
+/// The managed data plane deliberately takes no Codex file ownership. The existing
+/// TypeScript owner will drive sync and service operations through this runtime.
+pub(crate) fn serve_managed(handoff: ManagedLinkHandoff) -> Result<(), String> {
+    if handoff.schema != "ocx.full-link-handoff/1"
+        || !crate::relay_auth::is_valid_hex64(&handoff.generation)
+        || handoff.listen_port == 0
+        || handoff.tunnel_port == 0
+        || handoff.listen_port == handoff.tunnel_port
+        || !crate::relay_auth::is_valid_link_id(&handoff.link_id)
+        || !crate::relay_auth::is_valid_key_id(&handoff.api_key_id)
+        || !crate::relay_auth::is_valid_hex64(&handoff.token_fingerprint)
+    {
+        return Err("invalid managed Link handoff".to_owned());
+    }
+    let token_path = crate::platform::resolve_opencodex_home().join("service-api-token");
+    handoff.target(&token_path).map_err(str::to_owned)?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], handoff.listen_port)))
+        .map_err(|error| format!("managed Link bind failed: {error}"))?;
+    let committed = spawn_commit_watcher(handoff.generation.clone());
+    serve_listener(
+        listener,
+        RelayBacking::Managed {
+            handoff,
+            token_path,
+            #[cfg(unix)]
+            fence: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            supervisor: None,
+        },
+        committed,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn start_managed_foreground(
+    requested_port: Option<u16>,
+    allow_standalone: bool,
+) -> Result<(), String> {
+    let home = crate::platform::resolve_opencodex_home();
+    let lease = crate::foreground_owner::Lease::acquire()?;
+    // Another app's startup can briefly own the effective user's lifecycle lock.
+    let lifecycle =
+        crate::mutation_lock::MutationLock::lifecycle_with_timeout(Duration::from_secs(2))?;
+    let restart_owner = crate::service_owner::restart_owner(&home)?;
+    if allow_standalone && let Some(port) = crate::managed_link::standalone_port(&home)? {
+        if requested_port.is_some_and(|p| p != port) {
+            return Err("service port differs from the standalone configuration".into());
+        }
+        crate::platform::create_private_dir_if_missing(&home)?;
+        let identity = crate::managed_link::standalone_identity(&home, port)?;
+        if std::env::var_os("OCX_NATIVE_EXPECTED_LINK_OWNER")
+            .is_some_and(|v| v.to_str() != Some(&identity))
+        {
+            return Err("connection changed before runtime restart".into());
+        }
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .map_err(|e| format!("standalone listener bind failed: {e}"))?;
+        let generation = crate::platform::random_hex(32)?;
+        let owner = crate::foreground_owner::ForegroundOwner::publish(
+            &home,
+            port,
+            &generation,
+            &identity,
+            restart_owner,
+            &lease,
+        )?;
+        drop(lifecycle);
+        drop(lease);
+        let backing = RelayBacking::Standalone {
+            home,
+            generation,
+            secret: owner.secret.clone(),
+        };
+        return serve_listener(listener, backing, Arc::new(AtomicBool::new(true)));
+    }
+    let (handoff, identity, _sidecar) = crate::managed_link::startup_projection(&home)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if _sidecar.is_some() {
+        return Err("child-managed SSH unavailable on this platform".into());
+    }
+    if std::env::var_os("OCX_NATIVE_EXPECTED_LINK_OWNER")
+        .is_some_and(|v| v.to_str() != Some(&identity))
+    {
+        return Err("connection changed before runtime restart".into());
+    }
+    if requested_port.is_some_and(|port| port != handoff.listen_port) {
+        return Err("service port differs from the saved Remote Link listener".into());
+    }
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], handoff.listen_port)))
+        .map_err(|e| format!("managed Link bind failed: {e}"))?;
+    if _sidecar.is_some() {
+        crate::managed_link::record_startup_marker(&home, &identity, &handoff)?;
+    }
+    let (current, current_identity, _) = crate::managed_link::foreground_projection(&home)?;
+    if current_identity != identity || current.listen_port != handoff.listen_port {
+        return Err("Remote Link changed during startup".into());
+    }
+    let owner = crate::foreground_owner::ForegroundOwner::publish(
+        &home,
+        handoff.listen_port,
+        &handoff.generation,
+        &identity,
+        restart_owner,
+        &lease,
+    )?;
+    drop(lifecycle);
+    drop(lease);
+    let fence = Arc::new(crate::managed_link::fence::Fence::new(
+        owner.secret.clone(),
+        identity,
+    ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let supervisor = _sidecar
+        .map(|s| {
+            let check = fence.clone();
+            let record = handoff.clone();
+            let root = home.clone();
+            s.supervise(&home, move || check.check(&root, &record).is_ok())
+                .map(Arc::new)
+        })
+        .transpose()?;
+    serve_listener(
+        listener,
+        RelayBacking::Managed {
+            handoff,
+            token_path: home.join("service-api-token"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            supervisor,
+            fence: Some(fence),
+        },
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
 fn serve_foreground_inner(
     paths: ChildPaths,
     listen_port: u16,
@@ -675,26 +1040,75 @@ fn serve_foreground_inner(
         return Err("serve refused: child recovery state changed during startup".to_owned());
     }
     drop(startup_gate);
+    serve_listener(listener, RelayBacking::Ephemeral(paths), committed)
+}
+
+fn serve_listener(
+    listener: TcpListener,
+    backing: RelayBacking,
+    committed: Arc<AtomicBool>,
+) -> Result<(), String> {
     let actual_port = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?
         .port();
     let started_at_ms = now_epoch_ms();
     let shared = Arc::new(SharedServerState {
-        paths,
+        backing,
         listen_port: actual_port,
         started_instant: Instant::now(),
         started_at_ms,
         started_at_iso: format_iso8601_utc(started_at_ms),
         stop_flag: AtomicBool::new(false),
+        drain_workers: AtomicBool::new(false),
         stop_cv: (Mutex::new(false), Condvar::new()),
         last_generation: Mutex::new(None),
+        compression_peer: Mutex::new(None),
         committed,
         parity_cancel: CancelSlot::default(),
     });
 
-    let parity_shared = Arc::clone(&shared);
-    let parity_handle = thread::spawn(move || run_parity_loop(parity_shared));
+    #[cfg(unix)]
+    let signal_handle = if shared.native_owner().is_some() {
+        use signal_hook::{
+            consts::{SIGINT, SIGTERM},
+            iterator::Signals,
+        };
+        let mut signals =
+            Signals::new([SIGINT, SIGTERM]).map_err(|_| "could not install shutdown handler")?;
+        let handle = signals.handle();
+        let shared = Arc::downgrade(&shared);
+        thread::spawn(move || {
+            if signals.forever().next().is_some()
+                && let Some(shared) = shared.upgrade()
+            {
+                shared.signal_shutdown();
+            }
+        });
+        Some(handle)
+    } else {
+        None
+    };
+    let parity_handle = match &shared.backing {
+        RelayBacking::Ephemeral(paths) => {
+            let paths = paths.clone();
+            let shared = Arc::clone(&shared);
+            Some(thread::spawn(move || run_parity_loop(shared, paths)))
+        }
+        #[cfg(unix)]
+        RelayBacking::Managed {
+            fence: Some(_),
+            token_path,
+            ..
+        } => {
+            let home = token_path.parent().unwrap().to_owned();
+            let shared = Arc::clone(&shared);
+            Some(thread::spawn(move || managed_parity::run(shared, &home)))
+        }
+        #[cfg(unix)]
+        RelayBacking::Standalone { .. } => None,
+        RelayBacking::Managed { .. } => None,
+    };
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     let control_active = Arc::new(AtomicUsize::new(0));
 
@@ -751,10 +1165,33 @@ fn serve_foreground_inner(
         });
     }
 
+    #[cfg(unix)]
+    if let Some(handle) = signal_handle {
+        handle.close();
+    }
+    drop(listener);
+    if shared.drain_workers.load(Ordering::SeqCst) {
+        let (active, cv) = &*sem;
+        let workers = active.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            cv.wait_timeout_while(workers, crate::daemon::CLIENT_RESTART_DRAIN, |n| *n > 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
     shared.signal_shutdown();
     // Link WebSocket sockets close (1001, best effort) and are shut down within the close bound.
     crate::link_ws::stop_all();
-    let _ = parity_handle.join();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let RelayBacking::Managed {
+        supervisor: Some(supervisor),
+        ..
+    } = &shared.backing
+    {
+        supervisor.stop();
+    }
+    if let Some(handle) = parity_handle {
+        let _ = handle.join();
+    }
     Ok(())
 }
 
@@ -779,7 +1216,11 @@ impl Drop for ControlSlot {
     }
 }
 
-fn run_parity_loop(shared: Arc<SharedServerState>) {
+#[cfg(unix)]
+#[path = "managed_parity.rs"]
+mod managed_parity;
+
+fn run_parity_loop(shared: Arc<SharedServerState>, paths: ChildPaths) {
     let backoffs_ms: [u64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
     let mut failures = 0usize;
     let mut local_seq: u64 = 0;
@@ -790,7 +1231,7 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
             let (lock, cv) = &shared.stop_cv;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (guard, _) = cv
-                .wait_timeout(guard, Duration::from_millis(wait_ms))
+                .wait_timeout_while(guard, Duration::from_millis(wait_ms), |stopped| !*stopped)
                 .unwrap_or_else(|e| e.into_inner());
             if *guard || shared.stop_flag.load(Ordering::SeqCst) {
                 return;
@@ -800,11 +1241,11 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
             wait_ms = 50;
             continue;
         }
-        let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file) else {
+        let StateReadOutcome::Valid(st) = read_child_state(&paths.state_file) else {
             wait_ms = 5_000;
             continue;
         };
-        let Ok(creds) = shared.load_live_creds() else {
+        let Ok(target) = ephemeral_target(&paths, &st) else {
             wait_ms = 5_000;
             continue;
         };
@@ -820,7 +1261,12 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
             applied_codex_settings_digest: digest,
             sequence: local_seq,
         };
-        match post_parity_with(st.tunnel_port, &creds, &report, Some(&shared.parity_cancel)) {
+        match post_parity_with(
+            target.tunnel_port,
+            &target.creds,
+            &report,
+            Some(&shared.parity_cancel),
+        ) {
             Ok(204) => {
                 failures = 0;
                 wait_ms = 60_000;
@@ -937,7 +1383,7 @@ fn handle_client_connection(
             let Some(nonce) = req.header("x-ocx-child-shutdown-challenge") else {
                 return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
             };
-            let StateReadOutcome::Valid(state) = read_child_state(&shared.paths.state_file) else {
+            let Some(secret) = shared.shutdown_secret() else {
                 return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
             };
             if !valid_frame(&req) || challenge_count != 1 || !crate::relay_auth::is_valid_hex64(nonce) {
@@ -947,34 +1393,36 @@ fn handle_client_connection(
                 return write_json_response(&mut writer, 503, "Service Unavailable", &[], br#"{"error":"unavailable"}"#);
             };
             let binding = format!("{nonce}{server_nonce}");
-            let Some(listener_proof) = compute_child_shutdown_proof(&state.shutdown_secret, "listener", &binding) else {
+            let Some(listener_proof) = compute_child_shutdown_proof(&secret, "listener", &binding) else {
                 return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
             };
-            let Some(caller_proof) = compute_child_shutdown_proof(&state.shutdown_secret, "caller", &binding) else {
+            let Some(caller_proof) = compute_child_shutdown_proof(&secret, "caller", &binding) else {
                 return Ok(());
             };
             write!(
                 writer,
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nx-ocx-child-shutdown-nonce: {server_nonce}\r\nx-ocx-child-shutdown-proof: {listener_proof}\r\nConnection: keep-alive\r\n\r\n"
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nx-ocx-child-shutdown-nonce: {server_nonce}\r\nx-ocx-child-shutdown-proof: {listener_proof}\r\nx-ocx-native-drain: 1\r\nConnection: keep-alive\r\n\r\n"
             )?;
             writer.flush()?;
             let Ok(next) = read_request_head(&mut reader) else { return Ok(()) };
             let proof_count = next.headers.iter()
                 .filter(|(k, _)| k.eq_ignore_ascii_case("x-ocx-child-shutdown-proof"))
                 .count();
-            let still_current = match read_child_state(&shared.paths.state_file) {
-                StateReadOutcome::Valid(current) => constant_time_eq(
-                    current.shutdown_secret.as_bytes(),
-                    state.shutdown_secret.as_bytes(),
-                ),
-                _ => false,
-            };
+            let still_current = shared.shutdown_secret().is_some_and(|current| constant_time_eq(current.as_bytes(),secret.as_bytes()));
             if valid_frame(&next)
                 && proof_count == 1
                 && still_current
                 && next.header("x-ocx-child-shutdown-proof")
                     .is_some_and(|proof| constant_time_eq(proof.as_bytes(), caller_proof.as_bytes()))
             {
+                #[cfg(unix)]
+                if let Some((home,secret,generation))=shared.native_owner()
+                    && crate::runtime_health::mark_stopping(home,secret,generation).is_err() {
+                    return write_json_response(&mut writer,503,"Service Unavailable",&[],br#"{"error":"runtime_fence_unavailable"}"#);
+                }
+                if next.header("x-ocx-native-drain") == Some("1") {
+                    shared.drain_workers.store(true,Ordering::SeqCst);
+                }
                 let _ = write_json_response(&mut writer, 200, "OK", &[], br#"{"ok":true}"#);
                 shared.signal_shutdown();
                 return Ok(());
@@ -982,18 +1430,31 @@ fn handle_client_connection(
             write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#)
         }
         RouteDecision::LocalHealthz => {
-            let body = serde_json::to_vec(&serde_json::json!({
+            let health=serde_json::json!({
                 "service": "opencodex",
                 "version": OCX_PROTOCOL_COMPAT_VERSION,
                 "role": "client",
-                "ephemeralChild": true,
+                "ephemeralChild": matches!(&shared.backing, RelayBacking::Ephemeral(_)),
                 "uptime": shared.started_instant.elapsed().as_secs_f64(),
                 "pid": std::process::id(),
                 "port": shared.listen_port,
                 "startedAt": shared.started_at_iso,
                 "generationCommitted": committed,
-            }))
-            .unwrap_or_default();
+            });
+            #[cfg(unix)]
+            let health=if matches!(shared.backing,RelayBacking::Standalone{..}){
+                let mut health=health;
+                health["role"]="standalone".into();
+                health["restartCapability"]="v1".into();
+                health
+            }else{health};
+            let body=serde_json::to_vec(&health).unwrap_or_default();
+            #[cfg(unix)]
+            if let Some((_,secret,_))=shared.native_owner()
+                && let Some(challenge) = req.header(crate::runtime_health::CHALLENGE)
+                && let Some(proof) = crate::runtime_health::proof(secret,challenge,std::process::id(),shared.listen_port) {
+                return write_json_response(&mut writer,200,"OK",&[(crate::runtime_health::PROOF,&proof)],&body);
+            }
             write_json_response(&mut writer, 200, "OK", &[], &body)
         }
         RouteDecision::LocalReadyz => handle_local_readyz(&mut writer, shared),
@@ -1008,11 +1469,10 @@ fn handle_client_connection(
             // The link WebSocket is tried only with ocx-child's gate open and the Home's "on" applied for
             // the current link; otherwise today's 426, with no network I/O.
             if crate::link_ws_advert::gate_open()
-                && let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file)
-                && let Ok(creds) = shared.load_live_creds()
-                && crate::link_ws_advert::advertised(&creds.link_id)
+                && let Ok(target) = shared.load_live_target()
+                && crate::link_ws_advert::advertised(&target.creds.link_id)
             {
-                return crate::link_ws::serve(&mut reader, &mut writer, &req, st.tunnel_port, creds);
+                return crate::link_ws::serve(&mut reader, &mut writer, &req, target.tunnel_port, target.creds);
             }
             crate::link_ws::write_upgrade_required(&mut writer)
         }
@@ -1040,7 +1500,16 @@ fn handle_local_readyz<W: Write>(
     let uptime = shared.started_instant.elapsed().as_secs_f64();
     let pid = std::process::id();
     let port = shared.listen_port;
-    let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file) else {
+    #[cfg(unix)]
+    if matches!(shared.backing, RelayBacking::Standalone { .. }) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "service": "opencodex", "version": OCX_PROTOCOL_COMPAT_VERSION,
+            "role": "standalone", "status": "ready", "uptime": uptime,
+            "pid": pid, "port": port, "protocolVersion": 1
+        }))?;
+        return write_json_response(writer, 200, "OK", &[("Cache-Control", "no-store")], &body);
+    }
+    let Ok(RelayTarget { tunnel_port, creds }) = shared.load_live_target() else {
         let body = serde_json::to_vec(&serde_json::json!({
             "service": "opencodex",
             "version": OCX_PROTOCOL_COMPAT_VERSION,
@@ -1061,29 +1530,9 @@ fn handle_local_readyz<W: Write>(
             &body,
         );
     };
-    let Ok(creds) = shared.load_live_creds() else {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "service": "opencodex",
-            "version": OCX_PROTOCOL_COMPAT_VERSION,
-            "role": "client",
-            "status": "pending",
-            "uptime": uptime,
-            "pid": pid,
-            "port": port,
-            "protocolVersion": 1,
-            "link": { "state": "unavailable", "reason": "link_credential_unavailable" }
-        }))
-        .unwrap_or_default();
-        return write_json_response(
-            writer,
-            503,
-            "Service Unavailable",
-            &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-            &body,
-        );
-    };
-    match open_authenticated_upstream(st.tunnel_port, &creds, true) {
+    match open_authenticated_upstream(tunnel_port, &creds, true) {
         Ok(up) => {
+            shared.observe_compression(&up, &creds, tunnel_port);
             if let Some(gen_val) = &up.connection_generation
                 && let Ok(mut g) = shared.last_generation.lock()
             {
@@ -1165,46 +1614,37 @@ fn relay_request(
         }
     };
 
-    let req_body = if req.method == "GET" || req.method == "HEAD" {
-        Vec::new()
+    let request_framing = if matches!(req.method.as_str(), "GET" | "HEAD") {
+        BodyFraming::None
     } else {
-        let _ = client_reader
-            .get_ref()
-            .get_ref()
-            .set_read_timeout(Some(HEADER_AND_SSE_TIMEOUT));
-        match read_bounded_body(client_reader, validated.framing, LINK_RELAY_BODY_MAX_BYTES) {
-            Ok(b) => b,
-            Err(e) if e.to_string().contains("body_too_large") => {
-                return write_json_response(
-                    client_writer,
-                    413,
-                    "Payload Too Large",
-                    &[],
-                    br#"{"error":"link relay request body too large"}"#,
-                );
-            }
-            Err(_) => {
-                return write_json_response(
-                    client_writer,
-                    400,
-                    "Bad Request",
-                    &[],
-                    br#"{"error":"invalid request body"}"#,
-                );
-            }
+        validated.framing
+    };
+    if let BodyFraming::ContentLength(len) = request_framing
+        && len > LINK_RELAY_BODY_MAX_BYTES
+    {
+        return write_json_response(
+            client_writer,
+            413,
+            "Payload Too Large",
+            &[],
+            br#"{"error":"link relay request body too large"}"#,
+        );
+    }
+    let expect_continue = match req.header("expect") {
+        None => false,
+        Some(value) if value.eq_ignore_ascii_case("100-continue") => true,
+        Some(_) => {
+            return write_json_response(
+                client_writer,
+                417,
+                "Expectation Failed",
+                &[],
+                br#"{"error":"unsupported link relay expectation"}"#,
+            );
         }
     };
 
-    let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file) else {
-        return write_json_response(
-            client_writer,
-            503,
-            "Service Unavailable",
-            &[],
-            br#"{"error":"link_credential_unavailable"}"#,
-        );
-    };
-    let Ok(creds) = shared.load_live_creds() else {
+    let Ok(RelayTarget { tunnel_port, creds }) = shared.load_live_target() else {
         return write_json_response(
             client_writer,
             503,
@@ -1215,7 +1655,7 @@ fn relay_request(
     };
 
     let req_id = random_hex(16).unwrap_or_else(|_| "00000000000000000000000000000000".to_owned());
-    let mut upstream = match open_authenticated_upstream(st.tunnel_port, &creds, false) {
+    let mut upstream = match open_upload_upstream(tunnel_port, &creds) {
         Ok(u) => u,
         Err(UpstreamError::RelayAuthFailed(_)) => {
             return write_json_response(
@@ -1268,34 +1708,106 @@ fn relay_request(
 
     let before = format!(
         "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n{LINK_RELAY_SESSION_HEADER}: {}\r\n",
-        req.method, req.target, st.tunnel_port, upstream.nonce
+        req.method, req.target, tunnel_port, upstream.nonce
     );
     let mut after = String::new();
     for (k, v) in &validated.sanitized {
-        if k.eq_ignore_ascii_case("accept-encoding") {
+        if k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("expect") {
             continue;
         }
         after.push_str(&format!("{k}: {v}\r\n"));
     }
-    if req.method != "GET" && req.method != "HEAD" {
-        after.push_str(&format!("Content-Length: {}\r\n", req_body.len()));
+    if expect_continue {
+        client_writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        client_writer.flush()?;
+    }
+    let _ = client_reader
+        .get_ref()
+        .get_ref()
+        .set_read_timeout(Some(HEADER_AND_SSE_TIMEOUT));
+    let compress = shared.observe_compression(&upstream, &creds, tunnel_port);
+    let prepared =
+        match crate::request_compression::prepare(client_reader, req, request_framing, compress) {
+            Ok(body) => body,
+            Err(_) => {
+                return write_json_response(
+                    client_writer,
+                    400,
+                    "Bad Request",
+                    &[],
+                    br#"{"error":"incomplete link relay upload"}"#,
+                );
+            }
+        };
+    let outgoing_framing = if let Some(body) = &prepared {
+        if body.compressed {
+            after.push_str("Content-Encoding: zstd\r\n");
+        }
+        BodyFraming::ContentLength(body.bytes.len() as u64)
+    } else {
+        request_framing
+    };
+    match outgoing_framing {
+        BodyFraming::ContentLength(len) => after.push_str(&format!("Content-Length: {len}\r\n")),
+        BodyFraming::Chunked => after.push_str("Transfer-Encoding: chunked\r\n"),
+        BodyFraming::None if !matches!(req.method.as_str(), "GET" | "HEAD") => {
+            after.push_str("Content-Length: 0\r\n");
+        }
+        BodyFraming::None => {}
     }
     after.push_str("\r\n");
     let out_head = token_request_head(&before, auth_kind, creds.raw_token.as_slice(), &after);
 
-    if upstream.writer.write_all(out_head.as_slice()).is_err()
-        || (!req_body.is_empty() && upstream.writer.write_all(&req_body).is_err())
-        || upstream.writer.flush().is_err()
-    {
+    if upstream.writer.write_all(out_head.as_slice()).is_err() {
+        return write_json_response(
+            client_writer, 503, "Service Unavailable",
+            &[("Retry-After", "1"), ("x-opencodex-link-request-id", &req_id)],
+            br#"{"error":"Home is unreachable over Remote Link","code":"home_unreachable","message":"Home is unreachable over Remote Link"}"#,
+        );
+    }
+    let upload = if let Some(body) = prepared {
+        upstream.writer.write_all(&body.bytes)
+    } else {
+        match request_framing {
+            BodyFraming::None => Ok(()),
+            BodyFraming::ContentLength(len) => {
+                std::io::copy(&mut client_reader.take(len), &mut upstream.writer).and_then(|sent| {
+                    if sent == len {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated upload",
+                        ))
+                    }
+                })
+            }
+            BodyFraming::Chunked => stream_upstream_to_chunked_client(
+                client_reader,
+                &mut upstream.writer,
+                BodyFraming::Chunked,
+                Some(LINK_RELAY_BODY_MAX_BYTES),
+            ),
+        }
+    };
+    if let Err(error) = upload.and_then(|()| upstream.writer.flush()) {
+        // Never finish the upstream body or retry a request whose headers were dispatched.
+        let _ = upstream.writer.shutdown(Shutdown::Both);
+        let (status, reason) = match error.kind() {
+            std::io::ErrorKind::InvalidData if error.to_string() == "body_too_large" => {
+                (413, "Payload Too Large")
+            }
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                (400, "Bad Request")
+            }
+            _ => (502, "Bad Gateway"),
+        };
         return write_json_response(
             client_writer,
-            503,
-            "Service Unavailable",
-            &[
-                ("Retry-After", "1"),
-                ("x-opencodex-link-request-id", &req_id),
-            ],
-            br#"{"error":"Home is unreachable over Remote Link","code":"home_unreachable","message":"Home is unreachable over Remote Link"}"#,
+            status,
+            reason,
+            &[("x-opencodex-link-request-id", &req_id)],
+            br#"{"error":"link relay upload failed"}"#,
         );
     }
 

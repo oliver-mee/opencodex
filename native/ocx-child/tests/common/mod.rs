@@ -22,13 +22,30 @@ use ocx_child::relay_auth::{
 };
 
 pub struct MockHomeState {
+    pub advertise_zstd: AtomicBool,
     pub spoof_listener_proof: AtomicBool,
+    pub stall_next_preflight: AtomicBool,
     pub fast_mode: Mutex<Option<bool>>,
     pub catalog_slug: Mutex<String>,
+    pub catalog_body: Mutex<Option<String>>,
     pub catalog_status: AtomicU16,
+    pub hold_completion: AtomicBool,
+    pub roster_unavailable: AtomicBool,
+    pub on_next_model_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub corrupt_health_counter: AtomicBool,
+    pub model_reads: AtomicUsize,
+    pub route_unsupported: AtomicBool,
+    pub route_unavailable: AtomicBool,
+    pub claude_route: AtomicBool,
+    pub enabled_file_routes: Mutex<HashSet<String>>,
+    pub grok_route: AtomicBool,
+    pub codex_route: AtomicBool,
     pub settings_status: AtomicU16,
+    pub settings_body: Mutex<Option<Vec<u8>>>,
     pub used_nonces: Mutex<HashSet<String>>,
     pub parity_reports: Mutex<Vec<LinkChildParityReport>>,
+    pub managed_reports: Mutex<Vec<serde_json::Value>>,
+    pub reject_extended: AtomicBool,
     pub observed_data_headers: Mutex<Vec<Vec<(String, String)>>>,
     pub stop: AtomicBool,
     /// 0 answers parity reports, 1 holds the socket without answering, 2 trickles an
@@ -52,13 +69,30 @@ impl MockHomeServer {
         let key_id = key_id.to_owned();
         let link_id = link_id.to_owned();
         let state = Arc::new(MockHomeState {
+            advertise_zstd: AtomicBool::new(false),
             spoof_listener_proof: AtomicBool::new(false),
+            stall_next_preflight: AtomicBool::new(false),
             fast_mode: Mutex::new(None),
             catalog_slug: Mutex::new("home-initial".to_owned()),
+            catalog_body: Mutex::new(None),
             catalog_status: AtomicU16::new(200),
+            hold_completion: AtomicBool::new(false),
+            roster_unavailable: AtomicBool::new(false),
+            on_next_model_read: Mutex::new(None),
+            corrupt_health_counter: AtomicBool::new(false),
+            model_reads: AtomicUsize::new(0),
+            route_unsupported: AtomicBool::new(false),
+            route_unavailable: AtomicBool::new(false),
+            claude_route: AtomicBool::new(false),
+            enabled_file_routes: Mutex::new(HashSet::new()),
+            grok_route: AtomicBool::new(false),
+            codex_route: AtomicBool::new(false),
             settings_status: AtomicU16::new(200),
+            settings_body: Mutex::new(None),
             used_nonces: Mutex::new(HashSet::new()),
             parity_reports: Mutex::new(Vec::new()),
+            managed_reports: Mutex::new(Vec::new()),
+            reject_extended: AtomicBool::new(false),
             observed_data_headers: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             parity_mode: AtomicU8::new(0),
@@ -169,6 +203,10 @@ fn handle_mock_home_socket(
             return;
         }
     }
+    if !is_probe && st.stall_next_preflight.swap(false, Ordering::SeqCst) {
+        thread::sleep(Duration::from_secs(6));
+        return;
+    }
     let listener_proof = if st.spoof_listener_proof.load(Ordering::SeqCst) {
         "0".repeat(64)
     } else {
@@ -176,8 +214,13 @@ fn handle_mock_home_socket(
     };
     let generation = "mock-home-inst:1";
     let conn_proof = compute_connection_proof(fp, key_id, link_id, &nonce, generation).unwrap();
+    let compression_header = if st.advertise_zstd.load(Ordering::SeqCst) {
+        "x-opencodex-link-home-features: link-request-zstd/1\r\n"
+    } else {
+        ""
+    };
     let pre_resp = format!(
-        "HTTP/1.1 204 No Content\r\nx-opencodex-link-proof: {listener_proof}\r\nx-opencodex-link-connection: {generation}\r\nx-opencodex-link-connection-proof: {conn_proof}\r\ncache-control: no-store\r\n\r\n"
+        "HTTP/1.1 204 No Content\r\n{compression_header}x-opencodex-link-proof: {listener_proof}\r\nx-opencodex-link-connection: {generation}\r\nx-opencodex-link-connection-proof: {conn_proof}\r\ncache-control: no-store\r\n\r\n"
     );
     if writer.write_all(pre_resp.as_bytes()).is_err() || writer.flush().is_err() || is_probe {
         return;
@@ -214,14 +257,147 @@ fn handle_mock_home_socket(
     };
 
     match (data_req.method.as_str(), data_req.path.as_str()) {
+        (
+            "GET",
+            endpoint @ ("/v1/link-management/api/system/memory"
+            | "/v1/link-management/api/settings"
+            | "/v1/link-management/api/startup-health"
+            | "/v1/link-management/api/effort-caps"
+            | "/v1/link-management/api/injection-model"
+            | "/v1/link-management/api/sidecar-settings"),
+        ) => {
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"home":true, "request":data_req.target, "path":endpoint}),
+            )
+            .unwrap();
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = writer.write_all(&bytes);
+        }
+        ("GET", "/v1/link-management/api/system/health") => {
+            let counter = if st.corrupt_health_counter.load(Ordering::SeqCst) {
+                -1
+            } else {
+                2
+            };
+            let bytes=serde_json::to_vec(&serde_json::json!({"privateField":"discard","version":"fixture","status":"ok","service":"opencodex","pid":5,"uptime":1.75,
+                "spendLedger":{"ownership":"held","degraded":true,"initialized":true,"configured":false,"persistFailures":counter,"corruptRecords":0,"privateField":"discard"}})).unwrap();
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = writer.write_all(&bytes);
+        }
         ("GET", "/readyz") => {
-            let b = br#"{"status":"ready","protocolVersion":1,"minClientProtocolVersion":1,"maxClientProtocolVersion":1,"version":"2.98.0","managementUrl":"http://127.0.0.1"}"#;
+            let b = br#"{"status":"ready","protocol":1,"minimumClientProtocol":1,"protocolVersion":1,"minClientProtocolVersion":1,"maxClientProtocolVersion":1,"version":"2.98.0","managementUrl":"http://127.0.0.1"}"#;
             let _ = write!(
                 writer,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 b.len()
             );
             let _ = writer.write_all(b);
+        }
+        ("GET", "/v1/models")
+            if data_req.target == ocx_child::routes::CLAUDE_GATEWAY_MODELS
+                && data_req.header("anthropic-version") == Some("2023-06-01") =>
+        {
+            let b =
+                r#"{"data":[{"id":"ocx-claude-fixture","description":"fixture"},{"id":"ignore"}]}"#;
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            );
+        }
+        ("GET", "/v1/models")
+            if data_req.target == "/v1/models" && st.roster_unavailable.load(Ordering::SeqCst) =>
+        {
+            let _ = writer.write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        ("GET", "/v1/models") if data_req.target == "/v1/models" => {
+            let hook = st.on_next_model_read.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            st.model_reads.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"object":"list","data":[{"id":"ocx-codex-fixture","object":"model","owned_by":"openai","context_window":32768,"max_output_tokens":2048}]}"#;
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        ("GET", "/v1/link-management/route-intent")
+            if st.route_unsupported.load(Ordering::SeqCst) =>
+        {
+            let _ = writer.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        ("GET", "/v1/link-management/route-intent")
+            if st.route_unavailable.load(Ordering::SeqCst) =>
+        {
+            let _ = writer.write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        ("GET", "/v1/link-management/route-intent") => {
+            let ids = [
+                "codex",
+                "claude",
+                "claude-desktop",
+                "grok",
+                "qoder",
+                "qoder-cn",
+                "workbuddy",
+                "workbuddy-ai",
+                "opencode",
+                "pi",
+                "omp",
+                "hermes",
+                "openclaw",
+                "kimi",
+                "gajae",
+                "dsh",
+                "mcode",
+                "zcode",
+                "commandcode",
+                "prime",
+                "aside",
+                "raycast",
+                "omo",
+                "cline",
+                "kilo",
+                "droid",
+                "gentle-shell",
+                "t3code",
+            ];
+            let mut clients = serde_json::Map::new();
+            let mut sources = serde_json::Map::new();
+            for id in ids {
+                clients.insert(id.to_owned(), serde_json::json!({"enabled":id=="opencode" || st.enabled_file_routes.lock().unwrap().contains(id) || (id=="grok" && st.grok_route.load(Ordering::SeqCst)) || (id=="codex" && st.codex_route.load(Ordering::SeqCst)) || (id=="claude" && st.claude_route.load(Ordering::SeqCst))}));
+                sources.insert(id.to_owned(), serde_json::json!("device"));
+            }
+            let body=serde_json::json!({"version":1,"home":{"name":"fixture","version":"1"},"clients":clients,"sources":sources}).to_string();
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        ("GET", "/v1/hub-state") => {
+            let body = r#"{"schemaVersion":1,"runtimeRole":"hub","hubVersion":"2.98.0","providers":[],"oauth":[],"subagentModels":["provider/fixture"],"claudeCode":{"enabled":true}}"#;
+            let _ = write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
         }
         ("GET", "/v1/catalog") => {
             let status = st.catalog_status.load(Ordering::SeqCst);
@@ -233,7 +409,12 @@ fn handle_mock_home_socket(
                 return;
             }
             let slug = st.catalog_slug.lock().unwrap().clone();
-            let b = format!("{{\"models\":[{{\"slug\":\"{slug}\"}}]}}\n");
+            let b = st
+                .catalog_body
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| format!("{{\"models\":[{{\"slug\":\"{slug}\"}}]}}\n"));
             let _ = write!(
                 writer,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -260,7 +441,12 @@ fn handle_mock_home_socket(
                     "subagentDefaults": { "model": "gpt-5.6-sol", "reasoningEffort": "high" }
                 }
             });
-            let b = serde_json::to_vec(&doc).unwrap();
+            let b = st
+                .settings_body
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| serde_json::to_vec(&doc).unwrap());
             let _ = write!(
                 writer,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -270,6 +456,22 @@ fn handle_mock_home_socket(
         }
         ("POST", "/v1/link-management/child-parity") => {
             let text = std::str::from_utf8(&body).unwrap();
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            if json.get("routeClientOutcomes").is_some() {
+                assert!(body.len() <= 8192);
+                st.managed_reports.lock().unwrap().push(json);
+                let status = if st.reject_extended.load(Ordering::SeqCst) {
+                    "422 Invalid schema"
+                } else {
+                    "204 No Content"
+                };
+                write!(
+                    writer,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                return;
+            }
             let parsed = parse_link_child_parity_report(text).expect("valid LinkChildParityReport");
             let mode = st.parity_mode.load(Ordering::SeqCst);
             if mode != 0 {
@@ -282,7 +484,72 @@ fn handle_mock_home_socket(
                 b"HTTP/1.1 204 No Content\r\ncache-control: no-store\r\nConnection: close\r\n\r\n",
             );
         }
+        ("POST", "/v1/messages") => {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let model = request["model"].as_str().unwrap();
+            let events = [
+                (
+                    "message_start",
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"output_tokens":0}}}),
+                ),
+                (
+                    "content_block_start",
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                (
+                    "content_block_delta",
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OCX_RUST_FIXTURE_REPLY"}}),
+                ),
+                (
+                    "content_block_stop",
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                ),
+                (
+                    "message_delta",
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+                ),
+                ("message_stop", serde_json::json!({"type":"message_stop"})),
+            ];
+            let _ = writer.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for (name, data) in events {
+                let _ = write!(writer, "event: {name}\ndata: {data}\n\n");
+            }
+        }
         ("POST", "/v1/responses") => {
+            if serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|v| v["model"] == "ocx-codex-fixture")
+            {
+                let item = serde_json::json!({"type":"message","id":"msg_fixture","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OCX_CODEX_FIXTURE_REPLY"}]});
+                let events = [
+                    serde_json::json!({"type":"response.created","response":{"id":"resp_fixture"}}),
+                    serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_fixture","role":"assistant","content":[]}}),
+                    serde_json::json!({"type":"response.output_text.delta","item_id":"msg_fixture","output_index":0,"content_index":0,"delta":"OCX_CODEX_FIXTURE_REPLY"}),
+                    serde_json::json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    serde_json::json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[item],"usage":{"input_tokens":8,"output_tokens":5,"total_tokens":13}}}),
+                ];
+                let _=writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                for event in events {
+                    let _ = write!(
+                        writer,
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    );
+                }
+                return;
+            }
+            if let Some(expected) = data_req.header("x-fixture-compression") {
+                let sent_zstd = data_req.header("content-encoding") == Some("zstd");
+                assert_eq!(sent_zstd, expected == "zstd");
+                let raw = if sent_zstd {
+                    zstd::bulk::decompress(&body, 8192).unwrap()
+                } else {
+                    body
+                };
+                assert_eq!(raw, vec![b'a'; 8192]);
+            }
             let _ = writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let ev1 = b"event: response.created\ndata: {\"id\":\"resp_1\"}\n\n";
             let ev2 = b"event: response.completed\ndata: {\"ok\":true}\n\n";
@@ -290,6 +557,14 @@ fn handle_mock_home_socket(
             let _ = writer.write_all(ev1);
             let _ = writer.write_all(b"\r\n");
             let _ = writer.flush();
+            if data_req.header("x-fixture-drain") == Some("yes") {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while st.hold_completion.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let _ = write!(writer, "{:x}\r\n", ev2.len());
             let _ = writer.write_all(ev2);
             let _ = writer.write_all(b"\r\n0\r\n\r\n");

@@ -96,6 +96,12 @@ pub fn ensure_port_available_for_attach(port: u16, owned_pid: Option<u32>) -> Re
 
 /// The authenticated shutdown `stop_owned_daemon` sends (public for the link WebSocket's integration test).
 pub fn send_attested_shutdown(port: u16, shutdown_secret: &str) -> bool {
+    send_shutdown(port, shutdown_secret, false)
+}
+
+pub(crate) const CLIENT_RESTART_DRAIN: Duration = Duration::from_secs(20);
+
+pub(crate) fn send_shutdown(port: u16, shutdown_secret: &str, drain: bool) -> bool {
     let Ok(nonce) = random_hex(32) else {
         return false;
     };
@@ -159,8 +165,16 @@ pub fn send_attested_shutdown(port: u16, shutdown_secret: &str) -> bool {
     {
         return false;
     }
+    let drain_header = if drain {
+        if head.header("x-ocx-native-drain") != Some("1") {
+            return false;
+        }
+        "x-ocx-native-drain: 1\r\n"
+    } else {
+        ""
+    };
     let req = format!(
-        "POST /__ocx_child/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-ocx-child-shutdown-proof: {caller}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /__ocx_child/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-ocx-child-shutdown-proof: {caller}\r\n{drain_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
         return false;

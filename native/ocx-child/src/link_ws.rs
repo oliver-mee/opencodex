@@ -1779,6 +1779,8 @@ mod tests {
 
     fn creds() -> RelayCredentials {
         RelayCredentials {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tunnel: None,
             api_key_id: KEY_ID.into(),
             link_id: LINK_ID.into(),
             token_fingerprint: token_fingerprint_hex(TOKEN),

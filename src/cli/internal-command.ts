@@ -31,6 +31,17 @@ function optionValue(args: readonly string[], name: string): string | undefined 
  */
 export async function handleInternalCommand(args: readonly string[], execBoundary: CodexExecBoundaryAsyncDeps = {}): Promise<number> {
   const sub = args[0];
+  if (sub === "managed-link-handoff") {
+    if (args.length !== 1) return 2;
+    const { managedLinkHandoff } = await import("../client/managed-link-handoff");
+    try {
+      console.log(JSON.stringify(managedLinkHandoff()));
+      return 0;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "managed Link handoff refused");
+      return 1;
+    }
+  }
   if (sub === "codex-exec-target") {
     const bundled = args[1] === "--bundle-root";
     const root = bundled ? args[2] : undefined;

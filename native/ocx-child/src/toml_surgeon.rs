@@ -136,7 +136,7 @@ fn parse_toml_quoted_string(raw_val: &str) -> Option<String> {
     None
 }
 
-fn strip_inline_comment(val: &str) -> &str {
+pub(crate) fn strip_inline_comment(val: &str) -> &str {
     let mut in_basic = false;
     let mut in_literal = false;
     let mut escaped = false;
@@ -210,7 +210,7 @@ fn is_table_header(line: &str) -> bool {
     t.starts_with('[') && !t.starts_with('#')
 }
 
-fn parse_simple_table_name(line: &str) -> Option<String> {
+pub(crate) fn parse_simple_table_name(line: &str) -> Option<String> {
     let t = strip_inline_comment(line).trim();
     if !t.starts_with('[') || t.starts_with("[") && t.starts_with("[[") || !t.ends_with(']') {
         return None;
@@ -328,7 +328,7 @@ pub fn mark_structural_lines<S: AsRef<str>>(lines: &[S]) -> (Vec<bool>, bool) {
     (flags, multiline.is_some())
 }
 
-fn root_end_index<S: AsRef<str>>(lines: &[S], structural: &[bool]) -> usize {
+pub(crate) fn root_end_index<S: AsRef<str>>(lines: &[S], structural: &[bool]) -> usize {
     lines
         .iter()
         .enumerate()
@@ -553,7 +553,7 @@ fn strip_owned_web_search(content_lf: &str, injected_val: Option<&str>) -> Strin
         .join("\n")
 }
 
-fn ensure_root_web_search(
+pub(crate) fn ensure_root_web_search(
     content_lf: &str,
     disable: bool,
     prior_injected: Option<&str>,
@@ -673,7 +673,7 @@ fn normalize_absolute_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn resolve_catalog_binding(binding: &str, target: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_catalog_binding(binding: &str, target: &Path) -> Option<PathBuf> {
     let target = catalog_lookup_path(target.to_str()?);
     let binding = target.parent()?.join(catalog_lookup_path(binding));
     binding
@@ -780,7 +780,7 @@ fn strip_owned_catalog_path(mut content: String, target: &Path) -> Result<String
     Ok(content)
 }
 
-fn upsert_table_bool(
+pub(crate) fn upsert_table_bool(
     content_lf: &str,
     table_name: &str,
     key: &str,
@@ -840,7 +840,7 @@ fn upsert_table_bool(
     (out, None)
 }
 
-fn apply_subagent_defaults(
+pub(crate) fn apply_subagent_defaults(
     content_lf: &str,
     desired: Option<&crate::codex_settings::SubagentDefaults>,
     prior_written: Option<&WrittenSubagentDefaults>,
@@ -920,6 +920,71 @@ fn apply_subagent_defaults(
         format!("{trimmed}\n\n{block}")
     };
     (out, Some(written))
+}
+
+/// Whole-snapshot replay requires that stock's latest subagent ownership
+/// record and the markers in the hashed config identify the same defaults.
+#[cfg(unix)]
+pub(crate) fn snapshot_defaults_match(config: &[u8], written: &serde_json::Value) -> bool {
+    const KEYS: [&str; 2] = [
+        "default_subagent_model",
+        "default_subagent_reasoning_effort",
+    ];
+    if !KEYS.iter().any(|k| written[k].is_string()) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(config) else {
+        return false;
+    };
+    let lines: Vec<_> = text.trim_start_matches('\u{feff}').lines().collect();
+    let (structural, unterminated) = mark_structural_lines(&lines);
+    let markers = lines.iter().enumerate().filter(|(i, line)| {
+        structural[*i]
+            && matches!(
+                line.trim(),
+                MANAGED_AGENTS_TABLE_MARKER | MANAGED_SUBAGENT_DEFAULT_MARKER
+            )
+    });
+    if markers.clone().next().is_none() {
+        return true;
+    }
+    let Ok(doc) = parse_config(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let Some(agents) = doc.get("agents").and_then(|a| a.as_table()) else {
+        return false;
+    };
+    if unterminated
+        || KEYS
+            .iter()
+            .any(|k| agents.get(k).is_some_and(|v| !v.is_value()))
+    {
+        return false;
+    }
+    let Some(header) = lines.iter().enumerate().position(|(i, line)| {
+        structural[i] && parse_simple_table_name(line).as_deref() == Some("agents")
+    }) else {
+        return false;
+    };
+    let end = (header + 1..lines.len())
+        .find(|i| structural[*i] && is_table_header(lines[*i]))
+        .unwrap_or(lines.len());
+    markers.into_iter().all(|(i, line)| {
+        if line.trim() == MANAGED_AGENTS_TABLE_MARKER {
+            return i + 1 == header;
+        }
+        if i <= header || i + 1 >= end {
+            return false;
+        }
+        let Some((key, _)) = parse_key_value_line(lines[i + 1]) else {
+            return false;
+        };
+        KEYS.contains(&key.as_str())
+            && agents
+                .get(&key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| written[&key].as_str().is_none_or(|previous| previous == v))
+    })
 }
 
 fn strip_subagent_defaults(content_lf: &str, written: Option<&WrittenSubagentDefaults>) -> String {

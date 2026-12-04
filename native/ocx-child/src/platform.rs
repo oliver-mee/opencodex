@@ -946,6 +946,24 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn write_regular_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_app_file_atomic(path, bytes, false)
+}
+
+/// Replace an application-owned file without changing its directory permissions.
+pub(crate) fn write_app_file_atomic(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+) -> Result<(), String> {
+    write_checked_app_file(path, bytes, private, || Ok(()))
+}
+
+pub(crate) fn write_checked_app_file(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+    before_rename: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("path has no parent: {}", path.display()))?;
@@ -972,7 +990,11 @@ pub fn write_regular_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(preserved_mode.unwrap_or(0o600));
+            opts.mode(if private {
+                0o600
+            } else {
+                preserved_mode.unwrap_or(0o600)
+            });
         }
         opts.open(&tmp)
             .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?
@@ -982,6 +1004,10 @@ pub fn write_regular_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("failed writing {}: {e}", tmp.display()));
     }
     drop(f);
+    if let Err(e) = before_rename() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
@@ -1313,6 +1339,38 @@ pub fn resolve_user_home() -> PathBuf {
         return PathBuf::from(h);
     }
     PathBuf::from(".")
+}
+
+/// Use a bounded descriptor read for the Link key. The Unix open never follows a symlink.
+pub(crate) fn open_regular_key_file(path: &Path) -> Result<File, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "link key unavailable".to_owned())?;
+    if !metadata.is_file() {
+        return Err("link key is not a regular file".to_owned());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "link key unavailable".to_owned())?;
+    let opened = file
+        .metadata()
+        .map_err(|_| "link key unavailable".to_owned())?;
+    if !opened.is_file() {
+        return Err("link key is not a regular file".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if opened.file_attributes() & 0x400 != 0 {
+            return Err("link key is not a regular file".to_owned());
+        }
+    }
+    Ok(file)
 }
 
 pub fn resolve_opencodex_home() -> PathBuf {

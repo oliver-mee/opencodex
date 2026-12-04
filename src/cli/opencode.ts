@@ -56,6 +56,7 @@ import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { withoutSiblingMarker } from "../codex/sibling-start";
 import { parseJsonc } from "../lib/jsonc";
 import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
+import { execNativeChildApp, nativeChildLaunchPort, NATIVE_CHILD_PLACEHOLDER_KEY } from "./native-child-launch";
 export { parseJsonc };
 
 /**
@@ -660,31 +661,75 @@ export function opencodeNotFoundHint(
   return platform === "win32" && code === 9009 && !signal ? OPENCODE_INSTALL_HINT : null;
 }
 
+/** A Rust child projects Home's data-plane catalogue without using a local admin token. */
+async function fetchNativeChildOpencodeCatalog(port: number): Promise<OpencodeCatalogModel[]> {
+  const response = await directLocalHttpFetch(`http://127.0.0.1:${port}/v1/models`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(OPENCODE_PROXY_MODELS_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Rust child catalogue request failed (${response.status}).`);
+  }
+  const body: unknown = await response.json();
+  if (!isRecord(body) || !Array.isArray(body.data)) {
+    throw new Error("Rust child returned an invalid model catalogue.");
+  }
+  const seen = new Set<string>();
+  const models: OpencodeCatalogModel[] = [];
+  for (const row of body.data) {
+    if (!isRecord(row) || typeof row.id !== "string" || !row.id.trim() || seen.has(row.id)) continue;
+    seen.add(row.id);
+    const separator = row.id.indexOf("/");
+    const native = separator < 0;
+    models.push({
+      namespaced: row.id,
+      native,
+      ...(native ? { id: row.id } : { provider: row.id.slice(0, separator), id: row.id.slice(separator + 1) }),
+      contextWindow: typeof row.context_window === "number" ? row.context_window : undefined,
+      maxTokens: typeof row.max_output_tokens === "number" ? row.max_output_tokens : undefined,
+      reasoningEfforts: Array.isArray(row.reasoning_efforts)
+        ? row.reasoning_efforts.filter((effort): effort is string => typeof effort === "string") : undefined,
+      supportsReasoningEffort: typeof row.supports_reasoning_effort === "boolean" ? row.supports_reasoning_effort : undefined,
+    });
+  }
+  if (models.length === 0) throw new Error("Rust child returned no models.");
+  return models;
+}
+
 export async function cmdOpencode(args: string[]): Promise<number> {
   const startupConfig = loadConfig();
-  const live = await ensureProxyForOpencode(startupConfig);
-  if (!live) {
-    console.error("❌ Proxy did not become healthy after starting.");
-    return 1;
-  }
-
-  const apiKey = opencodeApiKey(startupConfig);
-  let proxyModels: OpencodeProxyModelRow[];
+  let apiKey: string;
+  let blocks: OpencodeProviderBlocks;
+  let childPort: number | undefined;
   try {
-    const managementToken = configuredAdminToken();
-    if (!managementToken) throw new Error("No local admin token is available; check the running proxy's home.");
-    proxyModels = await fetchOpencodeProxyModels(live, opencodeCatalogToken(managementToken), {
-      managementOrigin: localManagementOrigin({ ...startupConfig, hostname: live.hostname }, live.port),
-    });
+    childPort = await nativeChildLaunchPort();
+    if (childPort !== undefined) {
+      const catalog = await fetchNativeChildOpencodeCatalog(childPort);
+      apiKey = NATIVE_CHILD_PLACEHOLDER_KEY;
+      blocks = buildOpencodeProviderBlocksFromCatalog(childPort, catalog, "127.0.0.1", startupConfig);
+    } else {
+      const live = await ensureProxyForOpencode(startupConfig);
+      if (!live) {
+        console.error("❌ Proxy did not become healthy after starting.");
+        return 1;
+      }
+      apiKey = opencodeApiKey(startupConfig);
+      const managementToken = configuredAdminToken();
+      if (!managementToken) throw new Error("No local admin token is available; check the running proxy's home.");
+      const proxyModels = await fetchOpencodeProxyModels(live, opencodeCatalogToken(managementToken), {
+        managementOrigin: localManagementOrigin({ ...startupConfig, hostname: live.hostname }, live.port),
+      });
+      // /api/models may have completed and persisted initial provider selection.
+      const config = loadConfig();
+      const catalog = opencodeCatalogFromProxyRows(proxyModels, config);
+      blocks = buildOpencodeProviderBlocksFromCatalog(live.port, catalog, live.hostname, config);
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`❌ Could not fetch the model catalog from the proxy: ${reason}`);
     return 1;
   }
-  // /api/models may have completed and persisted initial provider selection.
-  const config = loadConfig();
-  const catalog = opencodeCatalogFromProxyRows(proxyModels, config);
-  const blocks = buildOpencodeProviderBlocksFromCatalog(live.port, catalog, live.hostname, config);
   const baseUrl = blocks.v1.options.baseURL;
   const modelCount = Object.keys(blocks.v1.models).length;
   console.error(`✅ opencode wired to ${baseUrl} — ${modelCount} model(s) under provider \`${OPENCODE_PROVIDER_ID}\`.`);
@@ -700,6 +745,7 @@ export async function cmdOpencode(args: string[]): Promise<number> {
     return 1;
   }
   const env = builtEnv;
+  if (childPort !== undefined) return execNativeChildApp("opencode", args, env);
   return await new Promise<number>(resolve => {
     const inv = commandInvocation("opencode", args);
     const child = spawn(inv.file, inv.args, { stdio: "inherit", env: env as NodeJS.ProcessEnv, ...inv.options });

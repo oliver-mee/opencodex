@@ -38,11 +38,12 @@ describe("generated model metadata stays in sync with its source", () => {
       const outDir = mkdtempSync(join(tmpdir(), "model-metadata-sync-"));
       const outPath = join(outDir, "model-metadata.ts");
 
+      const rustPath = join(outDir, "data.rs");
       const proc = Bun.spawn(
         ["bun", repoPath("scripts/generate-model-metadata.ts")],
         {
           cwd: repoRoot(),
-          env: { ...process.env, MODEL_METADATA_OUT: outPath },
+          env: { ...process.env, MODEL_METADATA_OUT: outPath, MODEL_METADATA_RUST_OUT: rustPath },
           stdout: "pipe",
           stderr: "pipe",
         },
@@ -50,6 +51,7 @@ describe("generated model metadata stays in sync with its source", () => {
       const exitCode = await proc.exited;
       expect(exitCode, await new Response(proc.stderr).text()).toBe(0);
 
+      expect(readFileSync(rustPath, "utf-8")).toBe(readFileSync(repoPath("native/ocx-child/src/model_output_limits/data.rs"), "utf-8"));
       expect(readFileSync(outPath, "utf-8")).toBe(readFileSync(GENERATED, "utf-8"));
     },
     30_000,

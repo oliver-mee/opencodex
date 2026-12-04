@@ -34,6 +34,7 @@ pub enum FramingError {
     Invalid,
     Smuggling,
     HeadersTooLarge,
+    ReadTimedOut,
     Eof,
 }
 
@@ -84,7 +85,10 @@ fn read_crlf_line_bounded<R: BufRead>(
 ) -> Result<Option<String>, FramingError> {
     let mut buf = Vec::new();
     loop {
-        let available = reader.fill_buf().map_err(|_| FramingError::Invalid)?;
+        let available = reader.fill_buf().map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => FramingError::ReadTimedOut,
+            _ => FramingError::Invalid,
+        })?;
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);

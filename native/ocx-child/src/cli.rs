@@ -30,7 +30,7 @@ use crate::platform::{
 };
 use crate::relay::{
     RelayCredentials, UpstreamError, fetch_home_authenticated, post_child_parity_report,
-    serve_foreground,
+    serve_foreground, serve_managed,
 };
 use crate::relay_auth::{is_valid_key_id, is_valid_link_id};
 use crate::routes::RelayAuthKind;
@@ -81,6 +81,25 @@ pub fn run_cli(args: &[String]) -> u8 {
             println!("opencodex {OCX_PROTOCOL_COMPAT_VERSION} (ocx-child ephemeral link client)");
             0
         }
+        "health" if args.len() == 1 || args[1..] == ["--json"] => {
+            match crate::runtime_health::observe(&resolve_opencodex_home()) {
+                Ok(health) => {
+                    if args.len() == 2 {
+                        println!("{}", serde_json::to_string(&health).unwrap());
+                    } else {
+                        println!(
+                            "OpenCodex client healthy (PID {}, port {})",
+                            health.pid, health.port
+                        );
+                    }
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
         "port" => cmd_port(),
         "link" => match args.get(1).map(String::as_str) {
             Some("port") => cmd_port(),
@@ -108,7 +127,41 @@ pub fn run_cli(args: &[String]) -> u8 {
                 cmd_attach_or_connect(&args[1..], false)
             }
         }
+        #[cfg(unix)]
+        "stop" if args.len() == 1 => match crate::runtime_health::stop(&resolve_opencodex_home()) {
+            Ok(()) => {
+                println!("OpenCodex client stopped");
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
+        #[cfg(unix)]
+        "start" if args[1..] == ["--foreground"] => {
+            match crate::relay::start_managed_foreground(None, false) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
         "serve" => cmd_serve(&args[1..]),
+        "internal" if args.len() == 2 && args[1] == "managed-link-handoff" => {
+            match crate::managed_link::handoff(&resolve_opencodex_home()) {
+                Ok(handoff) => {
+                    println!("{}", serde_json::to_string(&handoff).unwrap());
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+        "serve-managed" if args.len() == 1 => cmd_serve_managed(),
         "restart" => cmd_restart(),
         "sync" => cmd_sync(&args[1..]),
         "detach" | "disconnect" => cmd_detach(&args[1..]),
@@ -143,7 +196,7 @@ fn cmd_config_show() -> u8 {
     0
 }
 
-fn read_stdin_credential() -> Result<(String, SecretBytes), String> {
+pub(crate) fn read_stdin_credential() -> Result<(String, SecretBytes), String> {
     let mut raw = Vec::with_capacity(256);
     io::stdin()
         .take((MAX_STDIN_CREDENTIAL_BYTES + 1) as u64)
@@ -768,6 +821,8 @@ fn attach_locked(guard: &mut CodexHomeGuard, request: AttachRequest) -> Result<(
     };
     let fp = crate::relay_auth::token_fingerprint_hex(raw_key_str);
     let creds = RelayCredentials {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        tunnel: None,
         api_key_id: api_key_id.clone(),
         link_id: link_id.clone(),
         token_fingerprint: fp.clone(),
@@ -1023,6 +1078,33 @@ fn read_lifecycle_start() -> Result<LifecycleStart, String> {
     }
 }
 
+fn cmd_serve_managed() -> u8 {
+    const MAX_BYTES: u64 = 4096;
+    let mut bytes = Vec::new();
+    if io::stdin()
+        .lock()
+        .take(MAX_BYTES + 1)
+        .read_until(b'\n', &mut bytes)
+        .is_err()
+        || bytes.len() > MAX_BYTES as usize
+        || !bytes.ends_with(b"\n")
+    {
+        eprintln!("managed Link handoff is unreadable");
+        return 2;
+    }
+    let Ok(handoff) = serde_json::from_slice(&bytes) else {
+        eprintln!("managed Link handoff is invalid");
+        return 2;
+    };
+    match serve_managed(handoff) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
 fn cmd_serve(args: &[String]) -> u8 {
     let mut foreground = false;
     let mut lifecycle_start = false;
@@ -1186,6 +1268,8 @@ fn cmd_restart() -> u8 {
     };
     if let Ok(raw_token) = read_verified_link_key(&paths.key_file, &state.token_fingerprint) {
         let creds = RelayCredentials {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tunnel: None,
             api_key_id: state.api_key_id.clone(),
             link_id: state.link_id.clone(),
             token_fingerprint: state.token_fingerprint.clone(),
@@ -1213,7 +1297,7 @@ fn cmd_restart() -> u8 {
     0
 }
 
-fn emit_expectation_mismatch(phase: &str, reason: &str) -> u8 {
+pub(crate) fn emit_expectation_mismatch(phase: &str, reason: &str) -> u8 {
     eprintln!(
         "Sync refused ({phase}: {reason}); nothing was changed and local providers were not synced."
     );
@@ -1221,7 +1305,7 @@ fn emit_expectation_mismatch(phase: &str, reason: &str) -> u8 {
     5
 }
 
-fn cmd_sync(args: &[String]) -> u8 {
+pub(crate) fn sync_flags(args: &[String]) -> Result<(bool, Option<String>, Option<String>), u8> {
     let mut json_mode = false;
     let mut expect_link: Option<String> = None;
     let mut expect_hub_key: Option<String> = None;
@@ -1255,12 +1339,16 @@ fn cmd_sync(args: &[String]) -> u8 {
             i += 1;
         } else {
             eprintln!("unrecognized sync flag: {arg}");
-            return 2;
+            return Err(2);
         }
+    }
+    if expect_count > 0 && expect_link.is_none() && expect_hub_key.is_none() {
+        eprintln!("expected identity after sync expectation flag");
+        return Err(2);
     }
     if expect_count > 1 {
         eprintln!("ocx sync accepts one --expect-link or --expect-hub-key, given once.");
-        return 2;
+        return Err(2);
     }
     if let Some(id) = &expect_link
         && !is_valid_link_id(id)
@@ -1268,17 +1356,28 @@ fn cmd_sync(args: &[String]) -> u8 {
         eprintln!(
             "--expect-link needs a link id of the form lnk_ followed by 16 hex digits (see ocx connect status --json)."
         );
-        return 2;
+        return Err(2);
     }
     if let Some(k) = &expect_hub_key
-        && (k.trim().is_empty() || k.trim() != k || k.len() > 256)
+        && (k.trim().is_empty()
+            || k.trim() != k
+            || k.starts_with("--")
+            || k.encode_utf16().count() > 256)
     {
         eprintln!(
             "--expect-hub-key needs the connected API key id (see ocx connect status --json)."
         );
-        return 2;
+        return Err(2);
     }
 
+    Ok((json_mode, expect_link, expect_hub_key))
+}
+
+fn cmd_sync(args: &[String]) -> u8 {
+    let (json_mode, expect_link, expect_hub_key) = match sync_flags(args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
     let paths = current_paths();
     let has_expectation = expect_link.is_some() || expect_hub_key.is_some();
     let _lock = if has_expectation {
@@ -1404,6 +1503,8 @@ fn cmd_sync(args: &[String]) -> u8 {
         }
     };
     let creds = RelayCredentials {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        tunnel: None,
         api_key_id: state.api_key_id.clone(),
         link_id: state.link_id.clone(),
         token_fingerprint: state.token_fingerprint.clone(),

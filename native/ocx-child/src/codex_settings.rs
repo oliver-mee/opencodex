@@ -115,7 +115,9 @@ pub fn parse_home_codex_settings_document(bytes: &[u8]) -> Option<HomeCodexSetti
     };
     let multi_agent_mode = match s_obj.get("multiAgentMode")? {
         serde_json::Value::Null => None,
-        serde_json::Value::String(m) if matches!(m.as_str(), "v1" | "default" | "v2") => {
+        serde_json::Value::String(m)
+            if matches!(m.as_str(), "v1" | "default" | "v2" | "v2-plaintext") =>
+        {
             Some(m.clone())
         }
         _ => return None,
@@ -160,7 +162,7 @@ pub fn parse_home_codex_settings_document(bytes: &[u8]) -> Option<HomeCodexSetti
 impl HomeCodexSettings {
     pub fn validate(&self) -> bool {
         if let Some(mode) = &self.multi_agent_mode
-            && !matches!(mode.as_str(), "v1" | "default" | "v2")
+            && !matches!(mode.as_str(), "v1" | "default" | "v2" | "v2-plaintext")
         {
             return false;
         }

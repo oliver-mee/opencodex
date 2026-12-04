@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultConfig, saveConfig } from "../../src/config";
-import { serviceApiTokenFingerprint } from "../../src/lib/service-secrets";
+import { serviceApiTokenFingerprint, writeServiceApiTokenFile } from "../../src/lib/service-secrets";
 import { bindClientListener, scheduleStandaloneRecycle, startClientRuntime } from "../../src/client/runtime";
 import type { MachineListenerDeps } from "../../src/client/machine-listener";
 import type { OcxClientConnectionConfig } from "../../src/types";
@@ -49,6 +49,39 @@ function linkClientState(): OcxClientConnectionConfig {
 function servePlain(port: number): Server<unknown> {
   return Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("bound") });
 }
+
+test("managed Rust handoff contains only metadata for the existing Home Link", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ocx-managed-link-handoff-"));
+  const priorHome = process.env.OPENCODEX_HOME;
+  process.env.OPENCODEX_HOME = home;
+  try {
+    const { managedLinkHandoff } = await import("../../src/client/managed-link-handoff");
+    const config = getDefaultConfig();
+    config.port = freePort();
+    config.runtimeRole = "client";
+    config.client = linkClientState();
+    saveConfig(config);
+    expect(() => managedLinkHandoff()).toThrow("could not verify the existing service credential");
+    const token = `ocx_data_${"c".repeat(40)}`;
+    writeServiceApiTokenFile(token);
+    const handoff = managedLinkHandoff();
+    const { generation, ...projection } = handoff;
+    expect(generation).toMatch(/^[a-f0-9]{64}$/);
+    expect(projection).toEqual({
+      schema: "ocx.full-link-handoff/1",
+      listenPort: config.port,
+      tunnelPort: 34567,
+      linkId: "lnk_0123456789abcdef",
+      apiKeyId: "key-1",
+      tokenFingerprint: serviceApiTokenFingerprint(token),
+    });
+    expect(JSON.stringify(handoff)).not.toContain(token);
+  } finally {
+    if (priorHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = priorHome;
+    removeTreeWithRetry(home);
+  }
+});
 
 test("link runtime refuses a busy configured port instead of selecting an ephemeral port", async () => {
   const home = mkdtempSync(join(tmpdir(), "ocx-client-link-runtime-"));

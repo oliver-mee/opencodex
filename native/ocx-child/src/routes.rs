@@ -86,7 +86,37 @@ pub fn link_data_route_allowed(method: &str, path: &str, has_upgrade: bool) -> b
     if POST_DATA_PATHS.contains(&path) || CONTEXT_PATHS.contains(&path) {
         return method == "POST";
     }
+    if path == "/v1/videos" {
+        return method == "POST";
+    }
+    if let Some(video) = path.strip_prefix("/v1/videos/") {
+        let handle = video.strip_suffix("/content").unwrap_or(video);
+        return method == "GET"
+            && !handle.is_empty()
+            && !handle.contains('/')
+            && valid_url_segment(handle);
+    }
     method == "GET" && path.starts_with("/v1/opencodex/artifacts/")
+}
+
+fn valid_url_segment(segment: &str) -> bool {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut bytes = segment.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let digit = |byte: u8| char::from(byte).to_digit(16).map(|n| n as u8);
+            let Some(hi) = bytes.next().and_then(digit) else {
+                return false;
+            };
+            let Some(lo) = bytes.next().and_then(digit) else {
+                return false;
+            };
+            decoded.push((hi << 4) | lo);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
 }
 
 pub fn link_management_route_allowed(
@@ -98,7 +128,12 @@ pub fn link_management_route_allowed(
     if has_upgrade {
         return false;
     }
-    if path == "/v1/link-management/codex-settings" {
+    if matches!(
+        path,
+        "/v1/link-management/codex-settings"
+            | "/v1/link-management/route-intent"
+            | "/v1/link-management/route-catalog"
+    ) {
         return method == "GET" && query.is_empty();
     }
     let Some(suffix) = path.strip_prefix("/v1/link-management") else {
@@ -111,13 +146,8 @@ pub fn link_management_route_allowed(
     if raw_q.is_empty() {
         return true;
     }
-    for pair in raw_q.split('&') {
-        let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-        if FORBIDDEN_MANAGEMENT_QUERY_KEYS.contains(&key.as_str()) {
-            return false;
-        }
-    }
-    true
+    !url::form_urlencoded::parse(raw_q.as_bytes())
+        .any(|(key, _)| FORBIDDEN_MANAGEMENT_QUERY_KEYS.contains(&key.as_ref()))
 }
 
 fn is_loopback_hostname(host: &str) -> bool {
@@ -234,3 +264,5 @@ pub fn classify_child_ingress(
     }
     RouteDecision::Reject404
 }
+
+pub const CLAUDE_GATEWAY_MODELS: &str = "/v1/models?limit=1000&ids=cli";
