@@ -794,7 +794,7 @@ fn managed_sync_applies_routes_and_drains_the_runtime() {
         rows[0]["display_name"] = "Fixture".into();
         *server.state.catalog_body.lock().unwrap() = Some(catalog.to_string());
     }
-    fs::create_dir(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
     let invoke = |flags: &[&str]| {
         run_without_contention(
             Command::new(env!("CARGO_BIN_EXE_ocx"))
