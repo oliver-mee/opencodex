@@ -1,0 +1,30 @@
+{
+  "port": 10100,
+  "emptyCompletionRetry": false,
+  "dropCodexSafetyBuffering": false,
+  "fastRows": true,
+  "managementUsageMaxReadBytes": 67108864,
+  "appOwnedMemoryBudgetMb": 256,
+  "openaiProviderTierVersion": 2,
+  "providers": {
+    "openai": {
+      "adapter": "openai-responses",
+      "baseUrl": "https://chatgpt.com/backend-api/codex",
+      "authMode": "forward",
+      "codexAccountMode": "pool"
+    }
+  },
+  "defaultProvider": "openai",
+  "subagentModels": [
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6-luna"
+  ],
+  "subagentModelsVersion": 4,
+  "multiAgentMode": "v1",
+  "multiAgentSurfaceAdvisoryVersion": 1,
+  "multiAgentGuidanceEnabled": true,
+  "websockets": false,
+  "codexAutoStart": true,
+  "codexShimAutoRestore": true
+}
