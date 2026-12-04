@@ -4575,6 +4575,102 @@ fn run_without_contention(cmd: &mut Command) -> std::process::Output {
 
 #[cfg(unix)]
 #[test]
+fn disconnect_cleans_scoped_aside_owners_before_retiring_the_link() {
+    use serde_json::{Value, json};
+    let _lifecycle = FULL_CLIENT_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("disconnect-aside");
+    let home = &scratch.0;
+    let token = format!("ocx_data_{}", "a".repeat(40));
+    let key = "link:aside-disconnect";
+    let link = "lnk_0123456789abcdef";
+    let server = MockHomeServer::start(&token, key, link);
+    server
+        .state
+        .enabled_file_routes
+        .lock()
+        .unwrap()
+        .insert("aside".into());
+    let mut config = fixture_link_config(
+        pick_ephemeral_link_port().unwrap(),
+        server.port,
+        link,
+        key,
+        &ocx_child::relay_auth::token_fingerprint_hex(&token),
+    );
+    config["customField"] = "personal".into();
+    config["asideProfileSync"] = json!({"legacyProfileId":0,"allProfiles":true});
+    fs::write(home.join("config.json"), config.to_string()).unwrap();
+    let credential = home.join("service-api-token");
+    ocx_child::platform::write_private_atomic(&credential, token.as_bytes()).unwrap();
+    let aside = home.join(".aside");
+    fs::create_dir_all(aside.join("u/0")).unwrap();
+    fs::create_dir_all(aside.join("u/3")).unwrap();
+    let accounts = aside.join("accounts.json");
+    let manifest = r#"{"currentAccountId":0,"accounts":[{"id":0,"userId":"fixture-a"},{"id":3,"userId":"fixture-b"}]}"#;
+    fs::write(&accounts, manifest).unwrap();
+    let paths = [aside.join("u/0/models.json"), aside.join("u/3/models.json")];
+    let personal = json!({"providers":{"personal":{"keep":true}}});
+    let read = |path: &Path| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    for path in &paths {
+        fs::write(path, personal.to_string()).unwrap();
+    }
+    let run = |args: &[&str]| {
+        run_without_contention(
+            Command::new(env!("CARGO_BIN_EXE_ocx"))
+                .args(args)
+                .env_clear()
+                .env("HOME", home)
+                .env("OPENCODEX_HOME", home)
+                .env("CODEX_HOME", home.join(".codex")),
+        )
+    };
+    let synced = run(&["sync", "--expect-link", link, "--json"]);
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    let legacy = home.join("integrations/records.json");
+    let scoped = home.join("integrations/aside-profiles/3/records.json");
+    assert_eq!(read(&legacy)["aside"]["configPath"], json!(paths[0]));
+    assert_eq!(read(&scoped)["aside"]["configPath"], json!(paths[1]));
+    let applied = read(&paths[1]);
+    let mut edited = applied.clone();
+    edited["providers"]["opencodex"]["extra"] = "foreign".into();
+    fs::write(&paths[1], edited.to_string()).unwrap();
+    let args = [
+        "disconnect",
+        "--keep-catalog",
+        "--expect-link",
+        link,
+        "--json",
+    ];
+    let refused = run(&args);
+    assert!(!refused.status.success());
+    assert_eq!(read(&paths[1]), edited);
+    assert_eq!(fs::read_to_string(&credential).unwrap(), token);
+    assert_eq!(read(&scoped)["aside"]["configPath"], json!(paths[1]));
+    fs::write(&paths[1], serde_json::to_vec(&applied).unwrap()).unwrap();
+    let done = run(&args);
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(!credential.exists());
+    for path in &paths {
+        assert_eq!(read(path), personal);
+    }
+    assert!(read(&legacy).get("aside").is_none());
+    assert!(read(&scoped).get("aside").is_none());
+    assert_eq!(fs::read_to_string(&accounts).unwrap(), manifest);
+    assert_eq!(read(&home.join("config.json"))["customField"], "personal");
+}
+
+#[cfg(unix)]
+#[test]
 fn disconnect_without_route_receipt_checks_selected_droid_settings() {
     let _lifecycle = FULL_CLIENT_LIFECYCLE
         .lock()
