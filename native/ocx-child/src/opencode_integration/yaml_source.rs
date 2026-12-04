@@ -203,6 +203,69 @@ fn locate(text: &str, path: &[&str]) -> Result<Location, String> {
     Err(REFUSAL.into())
 }
 
+pub(super) fn contains_comments(text: &str) -> bool {
+    let mut scan = ScalarScan::default();
+    text.lines().any(|line| {
+        if scan.quote.is_none() {
+            if line.trim_start().starts_with('#') {
+                return true;
+            }
+            if line.trim_start().starts_with("- ") {
+                scan.started = false;
+            }
+        }
+        scan.comment(line)
+    })
+}
+
+pub(super) fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+pub(super) fn preserve_eof(original: &str, result: &mut String) {
+    let eol = line_ending(original);
+    if !original.is_empty() && !original.ends_with('\n') && result.ends_with(eol) {
+        result.truncate(result.len() - eol.len());
+    }
+}
+
+pub(super) fn upsert(original: &str, path: &[&str], leaf: &Document) -> Result<String, String> {
+    let loc = locate(original, path)?;
+    let eol = line_ending(original);
+    let mut insertion = String::new();
+    if loc.start == loc.end && loc.start > 0 && !original[..loc.start].ends_with('\n') {
+        insertion.push_str(eol);
+    }
+    let mut indent = loc.indent;
+    for ancestor in &path[loc.depth..path.len() - 1] {
+        insertion.push_str(&" ".repeat(indent));
+        insertion.push_str(ancestor);
+        insertion.push(':');
+        insertion.push_str(eol);
+        indent += 2;
+    }
+    insertion.push_str(&yaml::render_member(path[path.len() - 1], leaf, indent).replace('\n', eol));
+    let mut result = original.to_owned();
+    result.replace_range(loc.start..loc.end, &insertion);
+    preserve_eof(original, &mut result);
+    Ok(result)
+}
+
+pub(super) fn remove(original: &str, path: &[&str], require_empty: bool) -> Result<String, String> {
+    let loc = locate(original, path)?;
+    if !loc.existing
+        || (require_empty
+            && original[loc.start..loc.end]
+                .split_once('\n')
+                .is_some_and(|(_, body)| !body.trim().is_empty()))
+    {
+        return Err(REFUSAL.into());
+    }
+    let mut result = original.to_owned();
+    result.replace_range(loc.start..loc.end, "");
+    Ok(result)
+}
+
 pub(super) fn patch(
     bytes: &[u8],
     expected: &Document,
@@ -210,54 +273,21 @@ pub(super) fn patch(
     created: bool,
 ) -> Result<Vec<u8>, String> {
     let original = std::str::from_utf8(bytes).map_err(|_| REFUSAL)?;
-    let loc = locate(original, &PATH)?;
-    let eol = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut result = original.to_owned();
-    if enabled {
-        // Render only the missing path. Siblings are already present in the source.
+    let mut result = if enabled {
         let leaf = expected
             .get("providers")
             .and_then(|p| p.get("opencodex"))
             .ok_or(REFUSAL)?;
-        let mut insertion = String::new();
-        if loc.start == loc.end && loc.start > 0 && !original[..loc.start].ends_with('\n') {
-            insertion.push_str(eol);
-        }
-        let mut indent = loc.indent;
-        for ancestor in &PATH[loc.depth..PATH.len() - 1] {
-            insertion.push_str(&" ".repeat(indent));
-            insertion.push_str(ancestor);
-            insertion.push(':');
-            insertion.push_str(eol);
-            indent += 2;
-        }
-        insertion.push_str(&yaml::render_member("opencodex", leaf, indent).replace('\n', eol));
-        result.replace_range(loc.start..loc.end, &insertion);
+        upsert(original, &PATH, leaf)?
     } else {
-        if !loc.existing {
-            return Err(REFUSAL.into());
+        let content = remove(original, &PATH, false)?;
+        if created {
+            remove(&content, &PATH[..1], true).unwrap_or(content)
+        } else {
+            content
         }
-        result.replace_range(loc.start..loc.end, "");
-        if created
-            && let Ok(root) = locate(&result, &PATH[..1])
-            && root.existing
-        {
-            let range = &result[root.start..root.end];
-            if range
-                .split_once('\n')
-                .is_none_or(|(_, body)| body.trim().is_empty())
-            {
-                result.replace_range(root.start..root.end, "");
-            }
-        }
-    }
-    if !original.is_empty() && !original.ends_with('\n') && result.ends_with(eol) {
-        result.truncate(result.len() - eol.len());
-    }
+    };
+    preserve_eof(original, &mut result);
     if yaml::parse(result.as_bytes())?.stringify(true) != expected.stringify(true) {
         return Err(REFUSAL.into());
     }

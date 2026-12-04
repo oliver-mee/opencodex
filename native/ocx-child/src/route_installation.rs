@@ -53,15 +53,7 @@ fn paths(id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
             "config.toml",
         ),
         "raycast" => (home.join(".config/raycast/ai"), "providers.yaml"),
-        "dsh" => {
-            let raw = env::var("DSH_HOME").unwrap_or_default();
-            let dir = if raw.trim().is_empty() {
-                home.join(".dsh")
-            } else {
-                absolute(&raw, &home)?
-            };
-            (dir, "settings.yaml")
-        }
+        "dsh" => (client_export::dsh::home().ok()?, "settings.yaml"),
         "openclaw" => {
             let target = client_export::openclaw::Target::resolve(&home).ok()?;
             return Some((target.directory, Some(target.config)));

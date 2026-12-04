@@ -471,6 +471,73 @@ if (native.document.clients.pi.enabled) {
   }
 }
 
+if (native.document.clients.dsh.enabled) {
+  const dir = join(home, "dsh home");
+  const desktop = join(dir, "profiles/desktop");
+  const env = {...process.env, DSH_HOME:dir};
+  const legacy = join(dir, "settings.yaml");
+  const patch = join(desktop, "cordis.patch.yml");
+  const manifest = join(desktop, "package.json");
+  const config = load("config.json");
+  const run = (...args: string[]) => runNative(args, env);
+  const local = (action: string) => run("route", "to", "dsh", action, "--local", "--device", native.linkId, "--json");
+  const status = () => {
+    const result = run("integration", "client", "status", "--client", "dsh", "--json");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const stockApply = async () => (await materializeRouteIntent({
+    home, env, config, document: native.document, models: native.models, linkId: native.linkId,
+    statePath: join(home, "stock-route-intent"), localOff: [], onlyClients: ["dsh"],
+  })).outcomes.find(row => row.client === "dsh");
+  mkdirSync(desktop, {recursive:true});
+  writeFileSync(manifest, "{}");
+  assert.equal(status().supersededReason, "missing-store");
+  assert.equal(status().missingStoreDocument, "[]");
+  assert.notEqual(local("inherit").status, 0);
+  assert.equal(await Bun.file(legacy).exists(), false);
+  const livedIn = "# DSH profile\n- id: session-persistence-jsonl\n  config:\n    root: !!js dshHomePath('sessions')\n"
+    + "- id: llm-pi-ai\n  config:\n    providers:\n      mine: # personal\n        api: openai-completions\n"
+    + "- id: ui-chat\n  config:\n    transcriptView: detailed\n";
+  for (const [path, original] of [[patch, "# Desktop profile\r\n[]"], [patch, livedIn], [legacy, "preferences:\n  keep: true\n"]]) {
+    if (path === legacy) unlinkSync(manifest);
+    writeFileSync(path, original);
+    const row = await stockApply();
+    assert.equal(row?.outcome, "current", JSON.stringify(row));
+    const owner = load("integrations/records.json").dsh;
+    const expected = readFileSync(path, "utf8");
+    assert.equal(owner.configPath, path);
+    assert.equal(status().state, "current");
+    const undo = run("integration", "client", "restore", "--op", owner.opId, "--json");
+    assert.equal(undo.status, 0, undo.stderr);
+    assert.equal(readFileSync(path, "utf8"), original);
+    const enabled = local("inherit");
+    assert.equal(enabled.status, 0, enabled.stderr);
+    assert.equal(readFileSync(path, "utf8"), expected);
+    const nativeOwner = load("integrations/records.json").dsh;
+    for (const key of ["fragmentPaths", "createdContainers", "blockFingerprint", "semanticBlockFingerprint", "fileFingerprint"])
+      assert.deepEqual(nativeOwner[key], owner[key], key);
+    if (original === livedIn) {
+      const duplicate = expected + "- id: llm-pi-ai\n  config: {}\n";
+      writeFileSync(path, duplicate);
+      assert.equal(status().reason, "ambiguous-selector");
+      assert.notEqual(local("off").status, 0);
+      assert.equal(readFileSync(path, "utf8"), duplicate);
+      setLocalRouteIntentOff("dsh", false, join(home, "route-intent"));
+      writeFileSync(path, expected);
+    }
+    const disabled = local("off");
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.equal(readFileSync(path, "utf8"), original);
+    assert.equal(load("integrations/records.json").dsh, undefined);
+    setLocalRouteIntentOff("dsh", false, join(home, "route-intent"));
+    unlinkSync(path);
+  }
+  rmdirSync(desktop);
+  rmdirSync(dirname(desktop));
+  rmdirSync(dir);
+}
+
 if (native.document.clients.droid.enabled) {
   const dir = join(home, ".factory");
   mkdirSync(dir);

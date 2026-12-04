@@ -13,6 +13,8 @@ mod cline;
 #[cfg(unix)]
 mod droid;
 #[cfg(unix)]
+mod dsh;
+#[cfg(unix)]
 mod kilo;
 #[cfg(unix)]
 mod kimi;
@@ -38,7 +40,10 @@ fn parse_target(client: &str, bytes: &[u8]) -> Result<Document, String> {
     if client == "kilo" {
         return kilo::parse(bytes);
     }
-    if matches!(client, "gajae" | "mcode" | "omp" | "hermes" | "raycast") {
+    if matches!(
+        client,
+        "gajae" | "mcode" | "omp" | "hermes" | "raycast" | "dsh"
+    ) {
         return yaml::parse(bytes);
     }
     Document::parse(bytes)
@@ -64,6 +69,20 @@ pub(crate) fn provider_path(store: &Path, client: &str) -> Result<PathBuf, Strin
             return crate::client_export::zcode::journal_target(path);
         }
         return Ok(target.active().to_owned());
+    }
+    if client == "dsh" {
+        let target = dsh::Target::discover()?;
+        if let Some(bytes) = optional_bytes(&store.join("native-dsh-pending.json"))? {
+            let tx = Document::parse(&bytes)?.value();
+            let path = tx["entry"]["configPath"]
+                .as_str()
+                .ok_or("missing DSH journal path")?;
+            return target.bound(Path::new(path)).map(Path::to_owned);
+        }
+        return Ok(target
+            .select(read_records(store)?.get(client))?
+            .path
+            .to_owned());
     }
     if client == "kilo" {
         if let Some(bytes) = optional_bytes(&store.join("native-kilo-pending.json"))? {
@@ -366,7 +385,7 @@ pub(crate) fn verify_absent() -> Result<(), String> {
 }
 
 pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
-    let (path, installed, maps, desired, _droid_efforts) = match client {
+    let (path, installed, maps, desired, _droid_efforts, _dsh_provider) = match client {
         "opencode" => {
             let path = target();
             let installed = path.parent().is_some_and(Path::is_dir);
@@ -376,12 +395,13 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                 MAPS.as_slice(),
                 opencode::config(home, None, true)?,
                 None::<std::collections::BTreeMap<String, Vec<String>>>,
+                None::<Document>,
             )
         }
         #[cfg(unix)]
         "pi" | "prime" | "omo" | "gentle-shell" | "commandcode" | "kilo" | "gajae" | "mcode"
         | "omp" | "hermes" | "zcode" | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai"
-        | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" => {
+        | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" | "dsh" => {
             let connection = crate::managed_link::HomeRead::open(home)?;
             let models = crate::model_roster::fetch(&connection)?
                 .iter()
@@ -389,12 +409,16 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                 .collect::<Vec<_>>();
             connection.verify()?;
             let provider = crate::client_export::provider_config(home, client, &models, None)?;
+            let dsh_provider = (client == "dsh")
+                .then(|| dsh::desired(&provider))
+                .transpose()?;
             (
                 provider_path(&home.join("integrations"), client)?,
                 crate::route_installation::installed(client),
                 &["providers"][..],
                 provider.config,
                 provider.droid_efforts,
+                dsh_provider,
             )
         }
         _ => return Err(format!("unsupported integration {client}")),
@@ -488,6 +512,19 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                 }
             }
             #[cfg(unix)]
+            Ok(doc) if client == "dsh" => {
+                if r.is_some_and(|r| r["configPath"].as_str().map(Path::new) != Some(&path)) {
+                    ("conflict", Some("unowned-key"))
+                } else {
+                    dsh::classify(
+                        &doc,
+                        r,
+                        _dsh_provider.as_ref(),
+                        dsh::Target::discover()?.path(&path)?,
+                    )
+                }
+            }
+            #[cfg(unix)]
             Ok(doc) if client == "droid" => {
                 if r.is_some_and(|r| r["configPath"].as_str().map(Path::new) != Some(&path)) {
                     ("conflict", Some("unowned-key"))
@@ -555,6 +592,19 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                 "unestablished-schema"
             }
             .into();
+        }
+    }
+    #[cfg(unix)]
+    if client == "dsh" {
+        let target = dsh::Target::discover()?;
+        if let Some(issue) = target.select(r)?.issue
+            && path != target.profile
+        {
+            row["supersededBy"] = json!(target.profile);
+            row["supersededReason"] = issue.into();
+            if issue == "missing-store" {
+                row["missingStoreDocument"] = "[]".into();
+            }
         }
     }
     if let Some(v) = reason {
@@ -973,6 +1023,16 @@ mod writer {
         write_provider_maps("opencode", None, dir, path, desired, enabled, policy)
     }
 
+    fn lock_dsh(path: &Path) -> Result<(WriterLock, Option<WriterLock>), String> {
+        let target = dsh::Target::discover()?;
+        target.bound(path)?;
+        let legacy = WriterLock::acquire(&target.legacy)?;
+        let profile = (path == target.profile)
+            .then(|| WriterLock::acquire(&target.manifest))
+            .transpose()?;
+        Ok((legacy, profile))
+    }
+
     fn write_provider_maps(
         client: &str,
         provider: Option<&crate::client_export::ProviderDocument>,
@@ -996,6 +1056,11 @@ mod writer {
         } else {
             None
         };
+        let _dsh_locks = if client == "dsh" && path.parent().is_some_and(Path::is_dir) {
+            Some(lock_dsh(path)?)
+        } else {
+            None
+        };
         recover_stock_cline(client, dir, path)?;
         let pending = dir.join(format!("native-{client}-pending.json"));
         if let Some(bytes) = optional_bytes(&pending)? {
@@ -1012,6 +1077,63 @@ mod writer {
                 return Err(format!(
                     "{client} conflict: destination is owned by another integration"
                 ));
+            }
+            if client == "dsh" {
+                let prior = records.get(client);
+                let target = dsh::Target::discover()?;
+                let selected = target.select(prior)?;
+                let fragment = target.path(path)?;
+                if selected.path != path
+                    || prior.is_some_and(|owner| {
+                        owner["configPath"].as_str().map(Path::new) != Some(path)
+                            || !dsh::valid_paths(owner, fragment)
+                    })
+                {
+                    return Err("dsh conflict: route ownership names a different target".into());
+                }
+                if !enabled && prior.is_none() {
+                    return Ok(json!({"client":client,"changed":false,"state":"absent"}));
+                }
+                if enabled {
+                    crate::client_export::validate_dsh(
+                        dir.parent().ok_or("missing OpenCodex home")?,
+                    )?;
+                    if let Some(issue) = selected.issue {
+                        return Err(format!(
+                            "DSH Desktop profile {}: {issue}",
+                            target.profile.display()
+                        ));
+                    }
+                }
+                let before = optional_bytes(path)?;
+                let doc = yaml::parse(before.as_deref().unwrap_or_default())?;
+                let desired = provider.map(dsh::desired).transpose()?;
+                let (state, reason) = dsh::classify(&doc, prior, desired.as_ref(), fragment);
+                if state == "unsafe"
+                    || (state == "conflict"
+                        && (!enabled
+                            || policy == ConflictPolicy::Preserve
+                            || (policy == ConflictPolicy::RecoverOwned && prior.is_none())))
+                {
+                    return Err(format!(
+                        "dsh {state}: {}",
+                        reason.unwrap_or("ownership unavailable")
+                    ));
+                }
+                if (enabled && state == "current") || (!enabled && state == "absent") {
+                    return Ok(json!({"client":client,"changed":false,"state":state}));
+                }
+                let change =
+                    dsh::change(before.as_deref(), &doc, fragment, prior, desired.as_ref())?;
+                return commit_provider_change(
+                    client,
+                    dir,
+                    path,
+                    before.as_deref(),
+                    prior,
+                    state,
+                    change,
+                );
             }
             if client == "droid" {
                 let prior = records.get(client);
@@ -1709,6 +1831,18 @@ mod writer {
             platform::write_private_atomic(&dir.join("snapshots").join(client).join(id), bytes)?;
         }
         let unchanged = || {
+            if client == "dsh" {
+                let target = dsh::Target::discover()?;
+                target.bound(path)?;
+                if entry["kind"] != "restore" {
+                    let records = read_records(dir)?;
+                    let target = target.select(records.get(client))?;
+                    if target.path != path || (entry["kind"] != "disable" && target.issue.is_some())
+                    {
+                        return Err("DSH configuration changed before commit".into());
+                    }
+                }
+            }
             if client == "droid" {
                 let managed = match entry["kind"].as_str() {
                     Some("restore") => Vec::new(),
@@ -1955,6 +2089,7 @@ mod writer {
                     | "raycast"
                     | "kimi"
                     | "droid"
+                    | "dsh"
             ))
             && records.as_object().unwrap().iter().any(|(other, r)| {
                 other != client && r["configPath"].as_str().map(Path::new) == Some(path)
@@ -1974,7 +2109,9 @@ mod writer {
                     || (client == "openclaw" && !openclaw::valid_paths(record))
                     || (client == "raycast" && !raycast::valid_paths(record))
                     || (client == "kimi" && kimi::recorded(record).is_none())
-                    || (client == "droid" && !droid::valid_paths(record)))
+                    || (client == "droid" && !droid::valid_paths(record))
+                    || (client == "dsh"
+                        && !dsh::valid_paths(record, dsh::Target::discover()?.path(path)?)))
             {
                 return Err("conflicting integration ownership".into());
             }
@@ -2026,6 +2163,13 @@ mod writer {
             | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" => {
                 crate::client_export::destination(client)?
             }
+            "dsh" => dsh::Target::discover()?
+                .bound(Path::new(
+                    row["configPath"]
+                        .as_str()
+                        .ok_or("missing DSH journal path")?,
+                ))?
+                .to_owned(),
             "kilo" => kilo::journal_path(&row)?,
             "zcode" => crate::client_export::zcode::journal_target(Path::new(
                 row["configPath"]
@@ -2034,7 +2178,10 @@ mod writer {
             ))?,
             _ => return Err(format!("restore unavailable for {client}")),
         };
-        let _writer = WriterLock::acquire(&path)?;
+        let _dsh_locks = (client == "dsh").then(|| lock_dsh(&path)).transpose()?;
+        let _writer = (client != "dsh")
+            .then(|| WriterLock::acquire(&path))
+            .transpose()?;
         let _lifecycle = MutationLock::lifecycle()?;
         let _config = MutationLock::config(home)?;
         connection.verify()?;
@@ -2161,6 +2308,21 @@ mod writer {
             return Ok(());
         }
         let doc = parse_target(client, before.as_deref().unwrap_or(b"{}"))?;
+        if client == "dsh" {
+            let target = dsh::Target::discover()?;
+            let desired = crate::client_export::provider_config(home, client, models, model_names)?;
+            if dsh::classify(
+                &doc,
+                None,
+                Some(&dsh::desired(&desired)?),
+                target.path(&path)?,
+            )
+            .0 == "absent"
+            {
+                reconcile_provider_file(&store, client, &path, Some(&desired), false)?;
+            }
+            return Ok(());
+        }
         if client == "droid" {
             let desired = crate::client_export::provider_config(home, client, models, model_names)?;
             let view = droid::Reconciliation::new(

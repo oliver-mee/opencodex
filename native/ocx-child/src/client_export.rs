@@ -610,6 +610,14 @@ fn local_admission(cfg: &Value) -> bool {
         )
 }
 
+pub(crate) fn validate_dsh(home: &Path) -> Result<(), String> {
+    if local_admission(&managed_link::read_config::<Value>(home)?) {
+        Ok(())
+    } else {
+        Err("DSH requires a loopback-only listener.".into())
+    }
+}
+
 pub(crate) fn validate_droid(home: &Path) -> Result<(), String> {
     if local_admission(&managed_link::read_config::<Value>(home)?) {
         Ok(())
@@ -1070,8 +1078,8 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
         if client == "kimi" {
             validate_kimi(home)?;
         }
-        if client == "dsh" && !local_admission(&managed_link::read_config::<Value>(home)?) {
-            return Err("DSH requires a loopback-only listener.".into());
+        if client == "dsh" {
+            validate_dsh(home)?;
         }
         let provider = provider_config(home, client, &models, None)?;
         (

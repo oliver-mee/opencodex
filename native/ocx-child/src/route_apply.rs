@@ -369,6 +369,7 @@ pub(crate) fn finish_unowned_files(
                 | "raycast"
                 | "kimi"
                 | "droid"
+                | "dsh"
                 | "zcode"
                 | "kilo"
                 | "gajae"
