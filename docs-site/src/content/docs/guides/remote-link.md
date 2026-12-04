@@ -429,6 +429,8 @@ Unlike a full `ocx` Child, a clean detached `ocx-child` host needs no pre-runnin
 
 An `ocx-child` Child refreshes the Home catalog through `ocx sync` and never reads route intent. `ocx route to status` shows it as `route intent unsupported (ephemeral-child-no-route-intent)`. A route write naming it with `--device`, and `ocx route to sync --device` for it, are refused with `409 route_intent_unsupported` before anything changes; `ocx route to sync --device all` reports it `unsupported` without contacting it. Enrolling one saves no route intent, and `ocx sync` sends it the plain catalog sync even with `--overwrite-conflict`.
 
+On macOS or Linux, the experimental launcher bridge accepts an absolute path to the attached binary in `OCX_CHILD_BINARY`. Use the same OpenCodex and Codex homes as the child, then run `ocx claude` or `ocx opencode` as usual. The launcher checks the child and its link, reads the current model list through loopback, and replaces itself with the app. Codex continues to use the Rust child's own config and catalogue. OpenCode gets its provider settings for this launch only. Home route intent and the full management catalogue still require the full client.
+
 Keep `OPENCODEX_HOME` and `CODEX_HOME` pointed at the same directories throughout the connection. If detach reports a restore or shutdown error, keep the Child's recovery files and resolve the error before retrying.
 
 ### Windows computers
