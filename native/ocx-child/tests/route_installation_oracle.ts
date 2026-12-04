@@ -471,6 +471,85 @@ if (native.document.clients.pi.enabled) {
   }
 }
 
+if (native.document.clients.droid.enabled) {
+  const dir = join(home, ".factory");
+  mkdirSync(dir);
+  const path = join(dir, "settings.json");
+  const original = {
+    customModels: [
+      {model: "ocx-codex-fixture", displayName: "My model", baseUrl: "https://personal.example"},
+      {model: "mine", displayName: "OpenCodex: ocx-codex-fixture", vendorMetadata: {keep: true}},
+    ],
+    extra: "keep",
+  };
+  const originalText = JSON.stringify(original);
+  writeFileSync(path, originalText);
+  const stock = await materializeRouteIntent({home, config: load("config.json"), document: native.document,
+    models: native.models, linkId: native.linkId, statePath: join(home, "stock-route-intent"), localOff: [], onlyClients: ["droid"]});
+  const row = stock.outcomes.find(r => r.client === "droid");
+  assert.equal(row?.outcome, "current", JSON.stringify(row));
+  const owner = load("integrations/records.json").droid;
+  const expected = readFileSync(path, "utf8");
+  const run = (...args: string[]) => runNative(args, process.env);
+  const local = (action: string) => run("route", "to", "droid", action, "--local", "--device", native.linkId, "--json");
+  const status = () => {
+    const result = run("integration", "client", "status", "--client", "droid", "--json");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.equal(status().state, "current");
+  const restored = run("integration", "client", "restore", "--op", owner.opId, "--json");
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(readFileSync(path, "utf8"), originalText);
+  const enabled = local("inherit");
+  assert.equal(enabled.status, 0, enabled.stderr);
+  assert.equal(readFileSync(path, "utf8"), expected);
+  const nativeOwner = load("integrations/records.json").droid;
+  for (const key of ["fragmentPaths", "createdContainers", "blockFingerprint", "semanticBlockFingerprint", "fileFingerprint"])
+    assert.deepEqual(nativeOwner[key], owner[key], key);
+  const managed = load(".factory/settings.json").customModels[2];
+  assert.deepEqual(nativeOwner.fragmentPaths[0], ["customModels", `[v2:model=${managed.model},displayName=${managed.displayName}]`]);
+
+  const normalized = load(".factory/settings.json");
+  Object.assign(normalized.customModels[2], {id: "custom-model-1", index: 1});
+  const normalizedText = JSON.stringify(normalized, null, 2) + "\n";
+  writeFileSync(path, normalizedText);
+  assert.equal(status().state, "current");
+  const repeated = local("inherit");
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(readFileSync(path, "utf8"), normalizedText);
+  assert.equal(load("integrations/records.json").droid.opId, nativeOwner.opId);
+
+  const duplicate = JSON.stringify({...normalized, customModels: [...normalized.customModels, managed]});
+  writeFileSync(path, duplicate);
+  assert.equal(status().reason, "ambiguous-selector");
+  const overwrite = () => run("sync", "--expect-link", native.linkId, "--overwrite-conflict", "--overwrite-client", "droid", "--json");
+  assert.notEqual(overwrite().status, 0);
+  assert.equal(readFileSync(path, "utf8"), duplicate);
+  writeFileSync(path, normalizedText);
+  const override = join(dir, "settings.local.json");
+  writeFileSync(override, '{"customModels":[]}');
+  assert.equal(status().reason, "factory-settings-precedence");
+  assert.notEqual(overwrite().status, 0);
+  assert.equal(readFileSync(path, "utf8"), normalizedText);
+  unlinkSync(override);
+
+  const legacy = join(dir, "config.json");
+  const base = new URL(managed.baseUrl);
+  base.hostname = "localhost";
+  writeFileSync(legacy, JSON.stringify({custom_models:[{model:"legacy", base_url:base.href+"/"}]}));
+  assert.equal(status().reason, "factory-settings-precedence");
+  assert.notEqual(overwrite().status, 0);
+  unlinkSync(legacy);
+  const disabled = local("off");
+  assert.equal(disabled.status, 0, disabled.stderr);
+  assert.deepEqual(load(".factory/settings.json"), original);
+  assert.equal(load("integrations/records.json").droid, undefined);
+  setLocalRouteIntentOff("droid", false, join(home, "route-intent"));
+  unlinkSync(path);
+  rmdirSync(dir);
+}
+
 if (native.document.clients.kimi.enabled) {
   const dir=join(home,"kimi profile");
   mkdirSync(dir);

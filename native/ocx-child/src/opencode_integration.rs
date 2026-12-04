@@ -11,6 +11,8 @@ use std::{
 #[cfg(unix)]
 mod cline;
 #[cfg(unix)]
+mod droid;
+#[cfg(unix)]
 mod kilo;
 #[cfg(unix)]
 mod kimi;
@@ -359,7 +361,7 @@ pub(crate) fn verify_absent() -> Result<(), String> {
 }
 
 pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
-    let (path, installed, maps, desired) = match client {
+    let (path, installed, maps, desired, _droid_efforts) = match client {
         "opencode" => {
             let path = target();
             let installed = path.parent().is_some_and(Path::is_dir);
@@ -368,23 +370,26 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                 installed,
                 MAPS.as_slice(),
                 opencode::config(home, None, true)?,
+                None::<std::collections::BTreeMap<String, Vec<String>>>,
             )
         }
         #[cfg(unix)]
         "pi" | "prime" | "omo" | "gentle-shell" | "commandcode" | "kilo" | "gajae" | "mcode"
         | "omp" | "hermes" | "zcode" | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai"
-        | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" => {
+        | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" => {
             let connection = crate::managed_link::HomeRead::open(home)?;
             let models = crate::model_roster::fetch(&connection)?
                 .iter()
                 .map(|m| m.export())
                 .collect::<Vec<_>>();
             connection.verify()?;
+            let provider = crate::client_export::provider_config(home, client, &models, None)?;
             (
                 provider_path(&home.join("integrations"), client)?,
                 crate::route_installation::installed(client),
                 &["providers"][..],
-                crate::client_export::provider_config(home, client, &models, None)?.config,
+                provider.config,
+                provider.droid_efforts,
             )
         }
         _ => return Err(format!("unsupported integration {client}")),
@@ -416,6 +421,21 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
     }
     let (state, reason) = match target_bytes(client, &path) {
         Err(_) => ("unsafe", Some("not-regular-file")),
+        #[cfg(unix)]
+        Ok(None)
+            if client == "droid"
+                && droid::verify_precedence(
+                    &path,
+                    desired["customModels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
+                .is_err() =>
+        {
+            ("unsafe", Some("factory-settings-precedence"))
+        }
         Ok(None) => ("absent", None),
         #[cfg(unix)]
         Ok(Some(bytes)) if client == "openclaw" => {
@@ -459,6 +479,29 @@ pub(crate) fn status(home: &Path, client: &str) -> Result<Value, String> {
                         cline::classify(&doc, &bytes, r, &desired)
                     } else {
                         workbuddy::classify(&doc, &bytes, r, &desired)
+                    }
+                }
+            }
+            #[cfg(unix)]
+            Ok(doc) if client == "droid" => {
+                if r.is_some_and(|r| r["configPath"].as_str().map(Path::new) != Some(&path)) {
+                    ("conflict", Some("unowned-key"))
+                } else {
+                    let view = droid::Reconciliation::new(
+                        &doc,
+                        &bytes,
+                        r,
+                        &desired,
+                        _droid_efforts.as_ref(),
+                    );
+                    let guard = || {
+                        view.verify_written_rows(&path)?;
+                        droid::verify_precedence(&path, droid::recorded_rows(&doc, r)?)
+                    };
+                    if matches!(view.state, "current" | "stale" | "absent") && guard().is_err() {
+                        ("unsafe", Some("factory-settings-precedence"))
+                    } else {
+                        (view.state, view.reason)
                     }
                 }
             }
@@ -964,6 +1007,64 @@ mod writer {
                 return Err(format!(
                     "{client} conflict: destination is owned by another integration"
                 ));
+            }
+            if client == "droid" {
+                let prior = records.get(client);
+                if prior.is_some_and(|r| {
+                    !valid_owner(client, r)
+                        || r["configPath"].as_str().map(Path::new) != Some(path)
+                        || !droid::valid_paths(r)
+                }) {
+                    return Err("droid conflict: invalid route ownership".into());
+                }
+                if !enabled && prior.is_none() {
+                    return Ok(json!({"client":client,"changed":false,"state":"absent"}));
+                }
+                if enabled {
+                    crate::client_export::validate_droid(
+                        dir.parent().ok_or("missing OpenCodex home")?,
+                    )?;
+                }
+                let before = optional_bytes(path)?;
+                let raw = before.as_deref().unwrap_or(b"{}");
+                let doc = Document::parse(raw)?;
+                let view = droid::Reconciliation::new(
+                    &doc,
+                    raw,
+                    prior,
+                    desired,
+                    provider.and_then(|p| p.droid_efforts.as_ref()),
+                );
+                let (state, reason) = (view.state, view.reason);
+                if state == "unsafe"
+                    || (state == "conflict"
+                        && (!enabled
+                            || policy == ConflictPolicy::Preserve
+                            || (policy == ConflictPolicy::RecoverOwned && prior.is_none())))
+                {
+                    return Err(format!(
+                        "droid {state}: {}",
+                        reason.unwrap_or("ownership unavailable")
+                    ));
+                }
+                if enabled {
+                    view.verify_written_rows(path)?;
+                } else {
+                    droid::verify_precedence(path, droid::recorded_rows(&doc, prior)?)?;
+                }
+                if (enabled && state == "current") || (!enabled && state == "absent") {
+                    return Ok(json!({"client":client,"changed":false,"state":state}));
+                }
+                let change = view.merge(&doc, prior, enabled)?;
+                return commit_provider_change(
+                    client,
+                    dir,
+                    path,
+                    before.as_deref(),
+                    prior,
+                    state,
+                    change,
+                );
             }
             if client == "kimi" {
                 let prior = records.get(client);
@@ -1603,6 +1704,20 @@ mod writer {
             platform::write_private_atomic(&dir.join("snapshots").join(client).join(id), bytes)?;
         }
         let unchanged = || {
+            if client == "droid" {
+                let managed = match entry["kind"].as_str() {
+                    Some("restore") => Vec::new(),
+                    Some("disable") => droid::recorded_rows(
+                        &Document::parse(before.ok_or("missing Factory settings")?)?,
+                        Some(&entry["priorRecord"]),
+                    )?,
+                    _ => droid::recorded_rows(
+                        &Document::parse(after.ok_or("missing generated Factory settings")?)?,
+                        Some(&tx["record"]),
+                    )?,
+                };
+                droid::verify_precedence(path, managed)?;
+            }
             if client == "kilo" && tx["entry"]["kind"] != "restore" {
                 if kilo::bound_path(read_records(dir)?.get(client)) != path {
                     return Err("kilo destination changed before commit".into());
@@ -1641,6 +1756,7 @@ mod writer {
                     | "openclaw"
                     | "raycast"
                     | "kimi"
+                    | "droid"
             ) && crate::client_export::destination(client)? != path
             {
                 return Err(format!("{client} destination changed before commit"));
@@ -1833,6 +1949,7 @@ mod writer {
                     | "openclaw"
                     | "raycast"
                     | "kimi"
+                    | "droid"
             ))
             && records.as_object().unwrap().iter().any(|(other, r)| {
                 other != client && r["configPath"].as_str().map(Path::new) == Some(path)
@@ -1851,10 +1968,14 @@ mod writer {
                     || (client == "cline" && !cline::valid_paths(record))
                     || (client == "openclaw" && !openclaw::valid_paths(record))
                     || (client == "raycast" && !raycast::valid_paths(record))
-                    || (client == "kimi" && kimi::recorded(record).is_none()))
+                    || (client == "kimi" && kimi::recorded(record).is_none())
+                    || (client == "droid" && !droid::valid_paths(record)))
             {
                 return Err("conflicting integration ownership".into());
             }
+        }
+        if client == "droid" {
+            droid::verify_precedence(path, [])?;
         }
         let before = target_bytes(client, path)?;
         if !confirm && !matches_result(&row, before.as_deref()) {
@@ -1897,7 +2018,7 @@ mod writer {
             "opencode" => target(),
             "pi" | "prime" | "omo" | "gentle-shell" | "commandcode" | "hermes" | "mcode"
             | "omp" | "gajae" | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai" | "cline"
-            | "t3code" | "openclaw" | "raycast" | "kimi" => {
+            | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" => {
                 crate::client_export::destination(client)?
             }
             "kilo" => kilo::journal_path(&row)?,
@@ -2035,6 +2156,20 @@ mod writer {
             return Ok(());
         }
         let doc = parse_target(client, before.as_deref().unwrap_or(b"{}"))?;
+        if client == "droid" {
+            let desired = crate::client_export::provider_config(home, client, models, model_names)?;
+            let view = droid::Reconciliation::new(
+                &doc,
+                before.as_deref().unwrap_or_default(),
+                None,
+                &desired.config,
+                desired.droid_efforts.as_ref(),
+            );
+            if view.state == "absent" {
+                reconcile_provider_file(&store, client, &path, Some(&desired), false)?;
+            }
+            return Ok(());
+        }
         if client == "raycast" {
             let desired = crate::client_export::provider_config(home, client, models, model_names)?;
             if raycast::classify(

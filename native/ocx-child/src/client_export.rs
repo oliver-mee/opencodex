@@ -250,6 +250,7 @@ pub(crate) struct ProviderDocument {
     pub(crate) yaml: Option<String>,
     pub(crate) config: Value,
     pub(crate) model_names: Option<&'static str>,
+    pub(crate) droid_efforts: Option<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -377,6 +378,7 @@ pub(crate) fn provider_config(
                 yaml: Some(yaml),
                 config: desired,
                 model_names: Some(provider_names(client, home, requested, models)?),
+                droid_efforts: None,
             });
         }
         let mut desired = kilo_config(port, routed, &config);
@@ -386,14 +388,16 @@ pub(crate) fn provider_config(
             yaml: None,
             config: desired,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "droid" {
         let base_url = format!("http://{}:{port}/v1", probe_hostname(host));
         return Ok(ProviderDocument {
-            config: droid::document(&base_url, routed)?,
+            config: droid::document(&base_url, routed.clone())?,
             yaml: None,
             model_names: None,
+            droid_efforts: Some(droid::efforts(routed)),
         });
     }
     if client == "kimi" {
@@ -403,6 +407,7 @@ pub(crate) fn provider_config(
             yaml: Some(kimi::render(&doc)),
             config: doc,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "raycast" {
@@ -412,6 +417,7 @@ pub(crate) fn provider_config(
             config: doc.value(),
             yaml: Some(crate::opencode_integration::yaml::render(&doc)),
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "openclaw" {
@@ -424,6 +430,7 @@ pub(crate) fn provider_config(
             config: openclaw::document(&base_url, !loopback, routed),
             yaml: None,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "t3code" {
@@ -432,6 +439,7 @@ pub(crate) fn provider_config(
             config: t3code::document(&origin, routed),
             yaml: None,
             model_names: None,
+            droid_efforts: None,
         });
     }
     let host = match host {
@@ -457,6 +465,7 @@ pub(crate) fn provider_config(
             config: doc,
             yaml: None,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if matches!(client, "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai") {
@@ -470,6 +479,7 @@ pub(crate) fn provider_config(
             config,
             yaml: None,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "zcode" {
@@ -480,6 +490,7 @@ pub(crate) fn provider_config(
             config: doc,
             yaml: None,
             model_names: None,
+            droid_efforts: None,
         });
     }
     if client == "commandcode" {
@@ -489,6 +500,7 @@ pub(crate) fn provider_config(
             yaml: None,
             config: desired,
             model_names: Some(provider_names(client, home, requested, models)?),
+            droid_efforts: None,
         });
     }
     if matches!(client, "gajae" | "mcode" | "omp") {
@@ -507,6 +519,7 @@ pub(crate) fn provider_config(
             yaml: Some(yaml),
             config,
             model_names: None,
+            droid_efforts: None,
         });
     }
     let mut desired = pi_config(client, port, models, &config);
@@ -515,6 +528,7 @@ pub(crate) fn provider_config(
         yaml: None,
         config: desired,
         model_names: None,
+        droid_efforts: None,
     })
 }
 
@@ -577,6 +591,14 @@ fn local_admission(cfg: &Value) -> bool {
             host.to_ascii_lowercase().as_str(),
             "" | "localhost" | "127.0.0.1" | "::1" | "[::1]"
         )
+}
+
+pub(crate) fn validate_droid(home: &Path) -> Result<(), String> {
+    if local_admission(&managed_link::read_config::<Value>(home)?) {
+        Ok(())
+    } else {
+        Err("Factory Droid requires a loopback-only listener.".into())
+    }
 }
 
 pub(crate) fn validate_kimi(home: &Path) -> Result<(), String> {
@@ -1048,7 +1070,11 @@ fn run(home: &Path, options: Options<'_>) -> Result<(), ExportError> {
                 validate_t3code(home, false)?;
                 provider_config(home, client, &models, None)?.config
             }
-            "cline" | "openclaw" | "droid" => provider_config(home, client, &models, None)?.config,
+            "droid" => {
+                validate_droid(home)?;
+                provider_config(home, client, &models, None)?.config
+            }
+            "cline" | "openclaw" => provider_config(home, client, &models, None)?.config,
             "commandcode" => command_code(listener.port, &models),
             _ => pi_config(client, listener.port, &models, &cfg),
         };

@@ -98,6 +98,7 @@ pub(super) fn cleanup(
                         | "openclaw"
                         | "raycast"
                         | "kimi"
+                        | "droid"
                         | "zcode"
                         | "kilo"
                         | "gajae"
@@ -126,6 +127,7 @@ pub(super) fn cleanup(
                         | "openclaw"
                         | "raycast"
                         | "kimi"
+                        | "droid"
                         | "zcode"
                         | "kilo"
                         | "gajae"
@@ -179,8 +181,8 @@ pub(super) fn cleanup(
                     Some(
                         id @ ("pi" | "prime" | "omo" | "gentle-shell" | "commandcode" | "qoder"
                         | "qoder-cn" | "workbuddy" | "workbuddy-ai" | "cline" | "t3code"
-                        | "openclaw" | "raycast" | "kimi" | "zcode" | "kilo" | "gajae"
-                        | "mcode" | "omp" | "hermes"),
+                        | "openclaw" | "raycast" | "kimi" | "droid" | "zcode" | "kilo"
+                        | "gajae" | "mcode" | "omp" | "hermes"),
                     ) => {
                         let pending = store.join(format!("native-{id}-pending.json"));
                         if keep.contains_key(id)

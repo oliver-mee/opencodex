@@ -25,3 +25,22 @@ pub(super) fn document<'a>(
     }
     Ok(json!({"customModels":rows}))
 }
+
+pub(super) fn efforts<'a>(
+    models: impl IntoIterator<Item = &'a Value>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    super::qoder::sorted_catalog(models)
+        .into_iter()
+        .filter_map(|(id, model)| {
+            Some((
+                id,
+                model["reasoningEfforts"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        })
+        .collect()
+}

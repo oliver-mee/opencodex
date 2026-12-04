@@ -173,7 +173,7 @@ pub fn run(args: &[String]) -> u8 {
     let result = match parts.as_slice() {
         ["--help"] | ["help"] | ["-h"] => {
             println!(
-                "OpenCodex headless Remote Link client\n\n  start [--foreground] [--port PORT]\n  ensure\n  stop\n  restart\n  service status [--json]\n  service install|repair|start|stop|restart|upgrade|rollback|uninstall (macOS LaunchAgent)\n  health [--json]\n  ready [--json] [--wait [--timeout SECONDS]]\n  status [--json]\n  connect --link --key-stdin --link-id ID --tunnel-port PORT [--clients LIST] [--no-sync] [--catalog-timeout SECONDS]\n  connect status [--json]\n  disconnect [--keep-catalog] [--recover-config --yes] [--json] [--expect-link LINK_ID]\n  link port [--json]\n  link join ALIAS --probe [--expect-fingerprint SHA256:…] [--json]\n  link join ALIAS --expect-fingerprint SHA256:… [--clients LIST] [--json]\n  link status [--json]\n  link capture start [--minutes 1-60]|stop|status [--json]\n  link diagnostics [--limit N] [--since TIME] [--json]\n  config show [--json]\n  route to status|sync [--device this|LINK_ID] [--json]\n  route to codex|opencode|claude|grok|claude-desktop|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|kilo|gajae|mcode|omp|hermes off|inherit --local [--device this|LINK_ID] [--json]\n  route inspect --json\n  export --client opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid [--model-names alias|routed] [--json] [--out PATH] [--force]\n  integration client enable|disable --client CLIENT [--device this] [--json]\n  integration client status --client opencode|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|kilo|gajae|mcode|omp|hermes [--json]\n  integration client history [--client CLIENT] [--profile ID] [--json]\n  agent effort|sidecar|guidance|injection status [--json]\n  memory | observe memory [--limit N] [--json]\n  system [status|health|settings|startup health] [--json]\n  models --json\n  sync [--expect-link LINK_ID] [--json]\n  sync-cache [--json]\n  codex [args...]\n  claude [args...]\n  opencode [args...]"
+                "OpenCodex headless Remote Link client\n\n  start [--foreground] [--port PORT]\n  ensure\n  stop\n  restart\n  service status [--json]\n  service install|repair|start|stop|restart|upgrade|rollback|uninstall (macOS LaunchAgent)\n  health [--json]\n  ready [--json] [--wait [--timeout SECONDS]]\n  status [--json]\n  connect --link --key-stdin --link-id ID --tunnel-port PORT [--clients LIST] [--no-sync] [--catalog-timeout SECONDS]\n  connect status [--json]\n  disconnect [--keep-catalog] [--recover-config --yes] [--json] [--expect-link LINK_ID]\n  link port [--json]\n  link join ALIAS --probe [--expect-fingerprint SHA256:…] [--json]\n  link join ALIAS --expect-fingerprint SHA256:… [--clients LIST] [--json]\n  link status [--json]\n  link capture start [--minutes 1-60]|stop|status [--json]\n  link diagnostics [--limit N] [--since TIME] [--json]\n  config show [--json]\n  route to status|sync [--device this|LINK_ID] [--json]\n  route to codex|opencode|claude|grok|claude-desktop|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|kilo|gajae|mcode|omp|hermes off|inherit --local [--device this|LINK_ID] [--json]\n  route inspect --json\n  export --client opencode|pi|omp|gajae|prime|aside|omo|gentle-shell|cline|hermes|mcode|commandcode|kilo|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|t3code|openclaw|raycast|kimi|droid [--model-names alias|routed] [--json] [--out PATH] [--force]\n  integration client enable|disable --client CLIENT [--device this] [--json]\n  integration client status --client opencode|pi|prime|omo|gentle-shell|commandcode|zcode|qoder|qoder-cn|workbuddy|workbuddy-ai|cline|t3code|openclaw|raycast|kimi|droid|kilo|gajae|mcode|omp|hermes [--json]\n  integration client history [--client CLIENT] [--profile ID] [--json]\n  agent effort|sidecar|guidance|injection status [--json]\n  memory | observe memory [--limit N] [--json]\n  system [status|health|settings|startup health] [--json]\n  models --json\n  sync [--expect-link LINK_ID] [--json]\n  sync-cache [--json]\n  codex [args...]\n  claude [args...]\n  opencode [args...]"
             );
             Ok(())
         }
@@ -281,8 +281,8 @@ pub fn run(args: &[String]) -> u8 {
             "--client",
             client @ ("opencode" | "pi" | "prime" | "omo" | "gentle-shell" | "commandcode"
             | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai" | "cline" | "t3code"
-            | "openclaw" | "raycast" | "kimi" | "zcode" | "kilo" | "gajae" | "mcode"
-            | "omp" | "hermes"),
+            | "openclaw" | "raycast" | "kimi" | "droid" | "zcode" | "kilo" | "gajae"
+            | "mcode" | "omp" | "hermes"),
             tail @ ..,
         ] if tail.is_empty() || *tail == ["--json"] => {
             crate::opencode_integration::status(&resolve_opencodex_home(), client).map(|row| {
@@ -426,8 +426,8 @@ pub fn run(args: &[String]) -> u8 {
             "to",
             "opencode" | "claude" | "codex" | "grok" | "claude-desktop" | "pi" | "prime" | "omo"
             | "gentle-shell" | "commandcode" | "qoder" | "qoder-cn" | "workbuddy" | "workbuddy-ai"
-            | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "zcode" | "kilo" | "gajae"
-            | "mcode" | "omp" | "hermes",
+            | "cline" | "t3code" | "openclaw" | "raycast" | "kimi" | "droid" | "zcode" | "kilo"
+            | "gajae" | "mcode" | "omp" | "hermes",
             "off" | "inherit",
             flags @ ..,
         ] => {
@@ -494,6 +494,7 @@ pub fn run(args: &[String]) -> u8 {
                                 | "openclaw"
                                 | "raycast"
                                 | "kimi"
+                                | "droid"
                                 | "zcode"
                                 | "kilo"
                                 | "gajae"

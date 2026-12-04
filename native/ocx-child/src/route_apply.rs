@@ -368,6 +368,7 @@ pub(crate) fn finish_unowned_files(
                 | "openclaw"
                 | "raycast"
                 | "kimi"
+                | "droid"
                 | "zcode"
                 | "kilo"
                 | "gajae"
