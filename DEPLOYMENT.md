@@ -5,3 +5,10 @@ The base is upstream v2.100.11, commit 5c350d013261e84fd1b2d965c5b08976a8b7da24.
 OpenCodex serves TypeScript directly with Bun. On a Linux arm64 guest, check out the exact pushed tag, run `bun install --frozen-lockfile`, run the focused usage tests with Bun 1.4.4, then run `bun run build:gui` and `npm pack --ignore-scripts`. Record the tag, commit and package SHA-256.
 
 Install the resulting tarball with `pnpm add --global <absolute-tarball>`. Apply through `ocx service restart`, then check `ocx status --json` and send a Codex request through the proxy. To roll back use `pnpm add --global @bitkyc08/opencodex@2.100.11` followed by `ocx service restart`.
+
+
+## Installed release
+
+omevps runs `ome-2.100.11-3`, commit `581e9c07`, installed via pnpm. The package SHA-256 is `e206c5634a8f5a6dba15e2b87a4585ef54ebf46e9d2d00163818cab64206f951`. Its archive is under `~/.local/share/opencodex/releases/2.100.11-ome.3/`.
+
+For offline rollback, install the saved `~/.local/share/opencodex/releases/2.100.11/bitkyc08-opencodex-2.100.11.tgz` with `pnpm add --global` and run `ocx service restart`. Confirm the CLI and proxy both report 2.100.11.
