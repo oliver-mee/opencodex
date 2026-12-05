@@ -9,7 +9,7 @@ const CLIENT_LABELS = {
   claude_code: "Claude Code",
   claude_desktop: "Claude Desktop",
   grok: "Grok",
-  opencode: "OpenCode",
+  opencode: "OpenCode", hermes: "Hermes",
   aside: "Aside",
   "openviking-vlm": "openviking-vlm", "openviking-planner": "openviking-planner", vikingbot: "VikingBot",
   other: "logsV2.clientOther",
@@ -19,7 +19,7 @@ const CLIENT_LABELS = {
 const CLIENT_ICONS: Record<UsageClient, string | null> = {
   codex_cli: "openai.svg", codex_desktop: "openai.svg", codex_ide: "openai.svg",
   claude_code: "claude-color.svg", claude_desktop: "claude-color.svg",
-  grok: "grok.svg", opencode: "opencode.svg", aside: "aside.svg", other: null, unknown: null,
+  grok: "grok.svg", opencode: "opencode.svg", hermes: "hermes-agent.svg", aside: "aside.svg", other: null, unknown: null,
   "openviking-vlm": null, "openviking-planner": null, vikingbot: null,
 };
 

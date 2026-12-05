@@ -18,7 +18,7 @@ let calls: { url: string; init?: RequestInit }[];
 const originalFetch = globalThis.fetch;
 let serial = 0;
 const counts: Record<SourceClient, number> = {
-  all: 90, codex: 30, claude_code: 20, claude_desktop: 10, grok: 3, opencode: 4, aside: 5,
+  all: 90, codex: 30, claude_code: 20, claude_desktop: 10, grok: 3, opencode: 4, hermes: 0, aside: 5,
   "openviking-vlm": 0, "openviking-planner": 0, vikingbot: 0, other: 6, unknown: 12,
 };
 function echo(url: string) {
