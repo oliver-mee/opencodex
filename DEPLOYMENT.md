@@ -9,6 +9,6 @@ Install the resulting tarball with `pnpm add --global <absolute-tarball>`. Apply
 
 ## Installed release
 
-omevps runs `ome-2.100.11-3`, commit `581e9c07`, installed via pnpm. The package SHA-256 is `e206c5634a8f5a6dba15e2b87a4585ef54ebf46e9d2d00163818cab64206f951`. Its archive is under `~/.local/share/opencodex/releases/2.100.11-ome.3/`.
+omevps runs `ome-2.100.11-6`, installed via pnpm from a package built on omelaptop. The package SHA-256 is `174c570927956370446df64f87f6408a376882485279f4f339f5190ac5cbcba2`. Its archive is under `~/.local/share/opencodex/releases/2.100.11-ome.6/`.
 
-For offline rollback, install the saved `~/.local/share/opencodex/releases/2.100.11/bitkyc08-opencodex-2.100.11.tgz` with `pnpm add --global` and run `ocx service restart`. Confirm the CLI and proxy both report 2.100.11.
+For rollback, install the saved `~/.local/share/opencodex/releases/2.100.11-ome.5/opencodex-2.100.11-ome.5.tgz` with `pnpm add --global` and run `ocx service restart`. Confirm the CLI and proxy both report 2.100.11-ome.5.
