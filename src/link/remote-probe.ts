@@ -70,6 +70,10 @@ export async function probeReverseForward(runner: SshRunner, record: LinkRecord,
   } catch { /* No verdict without a bounded remote HTTP result. */ }
   return "unknown";
 }
+
+const HOME_SAMPLE_INTERVAL_MS = 1_000;
+const HOME_SAMPLE_GRACE_MS = 250;
+
 /** A local reply before SSH setup cannot vouch for the Home during the remote HTTP check. */
 export async function confirmReverseForward(runner: SshRunner, record: LinkRecord, knownHostsFile: string, homePort: number, signal: AbortSignal): Promise<"responded" | "stalled" | "unknown"> {
   const monitor = new AbortController();
@@ -86,23 +90,33 @@ export async function confirmReverseForward(runner: SshRunner, record: LinkRecor
   if (!await homeResponds() || proofSignal.aborted) return "unknown";
 
   let pending: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let sampleDue = performance.now();
+  // Keep deadlines anchored to the start of confirmation. A late callback cannot make up for a missed sample.
+  const hasCoverage = () => !proofSignal.aborted && performance.now() <= sampleDue + HOME_SAMPLE_GRACE_MS;
   const sampleHome = (): void => {
-    if (pending || proofSignal.aborted) return;
+    if (!hasCoverage() || pending) {
+      monitor.abort();
+      return;
+    }
+    sampleDue += HOME_SAMPLE_INTERVAL_MS;
     pending = homeResponds().then(healthy => {
-      if (!healthy) monitor.abort();
+      if (!healthy || !hasCoverage()) monitor.abort();
     }).finally(() => { pending = undefined; });
+    timer = setTimeout(sampleHome, Math.max(0, sampleDue - performance.now()));
   };
   const remote = probeReverseForward(runner, record, knownHostsFile, proofSignal);
   sampleHome();
-  const timer = setInterval(sampleHome, 1_000);
   try {
     const confirmation = await remote;
     if (confirmation !== "stalled") return confirmation;
-    clearInterval(timer);
+    // The remote process may have timed out while this event loop was unable to run the timer.
+    if (!hasCoverage()) return "unknown";
+    clearTimeout(timer);
     await pending;
-    return !proofSignal.aborted && await homeResponds() && !proofSignal.aborted ? "stalled" : "unknown";
+    return hasCoverage() && await homeResponds() && hasCoverage() ? "stalled" : "unknown";
   } finally {
-    clearInterval(timer);
+    clearTimeout(timer);
     monitor.abort();
   }
 }

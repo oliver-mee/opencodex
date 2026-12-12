@@ -1363,3 +1363,69 @@ test("a failed local sample vetoes replacement even if Home recovers before conf
     expect(h.killed).toEqual([]);
   } finally { confirmation.resolve(probeTimeout); await h.supervisor.stop(); await home.stop(true); }
 });
+
+test.skipIf(process.platform === "win32" || !Bun.which("curl"))("missed Home sampling deadlines during an event-loop stall veto replacement", async () => {
+  let inConfirmation = false;
+  let stalledAt = 0;
+  let resumedAt = 0;
+  let localSamples = 0;
+  const aboutToStall = new Int32Array(new SharedArrayBuffer(4));
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    const isForwarded = req.headers.get("x-fixture-forwarded") === "yes";
+    if (inConfirmation && !isForwarded) localSamples++;
+    if (inConfirmation && isForwarded && stalledAt === 0) {
+      return new Promise<Response>(resolve => setTimeout(() => {
+        stalledAt = performance.now();
+        Atomics.wait(aboutToStall, 0, 0, 5_500);
+        resumedAt = performance.now();
+        resolve(new Response(null, { status: 401 }));
+      }, 50));
+    }
+    return new Response(null, { status: 401 });
+  } });
+  // Relay bytes in a distinct process: the Home event loop can stall, the reverse relay cannot.
+  const relay = Bun.spawn([process.execPath, "-e", `
+    const { connect, createServer } = require('node:net');
+    const server = createServer(peer => {
+      const upstream = connect(${home.port!}, '127.0.0.1');
+      upstream.on('error', () => peer.destroy());
+      peer.on('error', () => upstream.destroy());
+      upstream.on('close', () => peer.destroy());
+      peer.on('close', () => upstream.destroy());
+      peer.pipe(upstream).pipe(peer);
+    });
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+  `], { stdout: "pipe", stderr: "inherit" });
+  let h: ReturnType<typeof forwardReviewHarness> | undefined;
+  try {
+    const reader = relay.stdout.getReader();
+    const { value } = await reader.read().finally(() => reader.releaseLock());
+    const port = Number(new TextDecoder().decode(value).trim());
+    expect(port).toBeGreaterThan(0);
+    const real = createSshRunner();
+    let runs = 0;
+    let pending: Promise<SshRunResult> | undefined;
+    h = forwardReviewHarness(home.port!, async () => {
+      if (++runs < 3) return probeTimeout;
+      inConfirmation = true;
+      return pending = real.run(["curl", "-q", "--noproxy", "*", "--silent", "--max-time", "5", "--output", "/dev/null", "--write-out", "%{http_code}", "-H", "x-fixture-forwarded: yes", `http://127.0.0.1:${port}/readyz`], { timeoutMs: 20_000 });
+    }, port);
+    h.supervisor.start();
+    h.advance(15_000);
+    await waitForProbe(() => runs === 1);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await waitForProbe(() => runs === 3);
+    expect(await pending).toMatchObject(probeTimeout);
+    await Bun.sleep(100);
+    expect(resumedAt - stalledAt).toBeGreaterThan(5_000);
+    expect(localSamples).toBeGreaterThan(0);
+    expect((await fetch(`http://127.0.0.1:${port}/readyz`)).status).toBe(401);
+    expect(h.killed).toEqual([]);
+  } finally {
+    await h?.supervisor.stop();
+    relay.kill();
+    await relay.exited;
+    await home.stop(true);
+  }
+}, 15_000);
