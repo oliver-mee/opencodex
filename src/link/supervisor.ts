@@ -22,6 +22,7 @@ import { effectiveLinkRoutes, emptyLinkStore, readLinkStore, type LinkRecord, ty
 import { CANDIDATE_KILL_GRACE_MS, createRouteRounds, type LinkRouteStatus } from "./route-rounds";
 import { linkSuspendedByRevoke, operationsJournalPath, revokeSuspensions } from "./operations-journal";
 import type { RouteProofRegistry } from "./route-proof";
+import { probeReverseForward } from "./remote-probe";
 
 export type LinkTunnelStatus =
   | {
@@ -62,7 +63,7 @@ export interface LinkSupervisor {
   status(): readonly LinkTunnelStatus[];
   /** `<runtime instance>:<generation>` of a Home-initiated link's current tunnel; every spawn changes it. */
   connectionGeneration?(linkId: string): string | undefined;
-  notifyAuthenticatedRequest?(apiKeyId: string): void;
+  notifyAuthenticatedRequest?(apiKeyId: string, connection?: string): void;
   stop(): Promise<void>;
 }
 
@@ -136,6 +137,18 @@ const TIMER_MS = 1_000;
 const SPAWN_GRACE_MS = 5_000;
 const FORWARD_RELEASE_DELAYS_MS = [1_000, 2_000] as const;
 const FORWARD_RELEASE_WINDOW_MS = 8_000;
+const FORWARD_CHECK_GRACE_MS = 15_000;
+const FORWARD_CHECK_RETRY_MS = 10_000;
+
+interface OwnedTunnel {
+  child: SshChild;
+  argv: readonly string[];
+  spawnedAt: number;
+  stopAt?: number;
+  killed?: boolean;
+  warned?: boolean;
+  forwardCheck?: { nextAt: number; misses: number; controller?: AbortController };
+}
 
 interface ForwardRelease {
   generation: number;
@@ -267,7 +280,9 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
   let timer: ReturnType<typeof setInterval> | undefined;
   const states = new Map<string, TunnelState>();
   /** stopAt/killed/warned: a failed link's child the tick stopped, kept until its exit is seen. */
-  const children = new Map<string, { child: SshChild; argv: readonly string[]; spawnedAt: number; stopAt?: number; killed?: boolean; warned?: boolean }>();
+  const children = new Map<string, OwnedTunnel>();
+  // One automatic replacement until the reverse path answers HTTP again.
+  const forwardRecoverySpent = new Set<string>();
   /**
    * Tunnel children (one-route tunnels, multi-route candidates and proven tunnels) a stop sent SIGTERM
    * and is awaiting; the tick sends SIGKILL after the grace.
@@ -280,7 +295,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
   const linkRevisions = new Map<string, number>();
   /** Reconnects in flight, so overlapping requests for one link restart it once. */
   const reconnects = new Map<string, Promise<boolean | "suspended">>();
-  /** Only a manual reconnect that drained an owned child can open this short retry window. */
+  /** A reconnect opens this short retry window only after draining an owned child. */
   const forwardReleases = new Map<string, ForwardRelease>();
   const holds = new Map<string, number>();
   const orphanUnverified = new Set<string>();
@@ -549,7 +564,9 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
   /** Every tunnel child's exit, one-route or multi-route, goes through here. */
   const watchExit = (linkId: string, child: SshChild, generation: number): void => {
     void child.exited.then(async () => {
-      if (children.get(linkId)?.child !== child) return;
+      const owned = children.get(linkId);
+      if (owned?.child !== child) return;
+      owned.forwardCheck?.controller?.abort();
       children.delete(linkId);
       conditionalRemovePidfile(linkId, child.pid);
       if (stopping) return;
@@ -576,7 +593,9 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
         if (exiting.get(linkId) === generation) exiting.delete(linkId);
       }
     }).catch(() => {
-      if (children.get(linkId)?.child !== child) return;
+      const owned = children.get(linkId);
+      if (owned?.child !== child) return;
+      owned.forwardCheck?.controller?.abort();
       children.delete(linkId);
       conditionalRemovePidfile(linkId, child.pid);
       if (stopping) return;
@@ -680,7 +699,10 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       connectionNames.set(record.id, nextLinkConnectionGeneration());
       // An older child's exit still being classified no longer speaks for this link.
       exiting.delete(record.id);
-      children.set(record.id, { child, argv, spawnedAt: now() });
+      const spawnedAt = now();
+      children.set(record.id, { child, argv, spawnedAt,
+        ...(record.remotePlatform === "windows" ? {} : { forwardCheck: { nextAt: spawnedAt + FORWARD_CHECK_GRACE_MS, misses: 0 } }),
+      });
       orphanUnverified.delete(record.id);
       history.spawned(record.id);
       setEvent(record.id, { type: "spawn", now: now() });
@@ -692,6 +714,46 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
     }
   };
 
+  const checkForward = (record: LinkRecord, child: OwnedTunnel, at: number): void => {
+    const check = child.forwardCheck;
+    const homePort = store.listenerPort;
+    if (!check || check.controller || at < check.nextAt || homePort === null) return;
+    const controller = new AbortController();
+    check.controller = controller;
+    const generation = generations.get(record.id);
+    const current = () => !stopping && !controller.signal.aborted && children.get(record.id) === child
+      && generations.get(record.id) === generation;
+
+    void (async () => {
+      const result = await probeReverseForward(runner, record, linkKnownHostsPath(), controller.signal);
+      if (!current()) return;
+      if (result === "responded") forwardRecoverySpent.delete(record.id);
+      if (result !== "stalled" || forwardRecoverySpent.has(record.id)) {
+        delete child.forwardCheck;
+        return;
+      }
+      if (++check.misses < 2) {
+        check.nextAt = now() + FORWARD_CHECK_RETRY_MS;
+        return;
+      }
+      // A stalled Home listener would look identical through a perfectly healthy reverse forward.
+      try {
+        const response = await fetch(`http://127.0.0.1:${homePort}/readyz`, {
+          redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]),
+        });
+        void response.body?.cancel().catch(() => {});
+        if (!current() || response.status !== 401) return;
+        // Both earlier timeouts can belong to a Home stall that just ended.
+        const confirmation = await probeReverseForward(runner, record, linkKnownHostsPath(), controller.signal);
+        if (!current()) return;
+        if (confirmation === "responded") forwardRecoverySpent.delete(record.id);
+        if (confirmation === "stalled") await supervisor.reconnect(record.id, child);
+      } finally {
+        delete child.forwardCheck;
+      }
+    })().catch(() => { /* An unavailable local listener or inconclusive check is not a restart trigger. */ })
+      .finally(() => { delete check.controller; });
+  };
   const tick = (): void => {
     // The SIGKILL for any tunnel child a stop is draining runs even while lifecycle work is pending or the
     // supervisor shuts down: no reload, removal, reconnect or shutdown waits on an ssh that ignores SIGTERM.
@@ -754,8 +816,10 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       if (child && ((before.kind === "connecting" && current - before.since >= SPAWN_GRACE_MS)
         || (retryInFlight(before) && current - child.spawnedAt >= RETRY_GRACE_MS))) {
         setEvent(record.id, { type: "ready", now: current });
+        checkForward(record, child, current);
         continue;
       }
+      if (child && before.kind === "connected") checkForward(record, child, current);
       const next = setEvent(record.id, { type: "tick", now: current }, "timeout");
       if (next.kind === "failed" && !next.inFlight && child && retryInFlight(before)) {
         // A retry started just before the outage limit has not had its grace yet. It carries on as
@@ -822,6 +886,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       return;
     }
     const generation = generations.get(linkId);
+    current.forwardCheck?.controller?.abort();
     children.delete(linkId);
     current.child.kill("SIGTERM");
     // A child the tick already stopped keeps its stop time and its SIGKILL.
@@ -834,6 +899,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
   };
 
   const invalidateLink = (linkId: string): void => {
+    children.get(linkId)?.forwardCheck?.controller?.abort();
     forwardReleases.delete(linkId);
     linkRevisions.set(linkId, (linkRevisions.get(linkId) ?? 0) + 1);
     generations.set(linkId, (generations.get(linkId) ?? 0) + 1);
@@ -854,7 +920,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
     return release;
   };
 
-  return {
+  const supervisor = {
     start() {
       if (lifecycleFlight) return;
       begin();
@@ -920,6 +986,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
         const flaggedChanged = [...changed].filter(linkId => orphanUnverified.has(linkId));
         for (const linkId of changed) {
           forwardReleases.delete(linkId);
+          forwardRecoverySpent.delete(linkId);
           rounds.cancel(linkId);
           const watch = orphanWatches.get(linkId);
           const next = nextStore.links.find(link => link.id === linkId);
@@ -934,6 +1001,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
         // A removed link takes its block with it; a link added again later is settled from its pidfile below.
         for (const linkId of recordInstances.keys()) {
           if (nextInstances.has(linkId)) continue;
+          forwardRecoverySpent.delete(linkId);
           forwardReleases.delete(linkId);
           rounds.cancel(linkId);
           orphanWatches.delete(linkId);
@@ -1003,7 +1071,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       return runLifecycle(() => stopChild(linkId));
     },
     holdLink,
-    reconnect(linkId: string) {
+    reconnect(linkId: string, stalled?: OwnedTunnel): Promise<boolean | "suspended"> {
       const inFlight = reconnects.get(linkId);
       if (inFlight) return inFlight;
       const linkRevision = linkRevisions.get(linkId);
@@ -1024,6 +1092,12 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
         const ownedChild = children.has(linkId);
         const revision = lifecycleRevision;
         const instance = recordInstance(record, store.listenerPort);
+        if (stalled) {
+          if (children.get(linkId) !== stalled || rounds.isMultiRoute(record) || forwardRecoverySpent.has(linkId)
+            || stalled.forwardCheck?.controller?.signal.aborted !== false) return;
+          forwardRecoverySpent.add(linkId);
+          history.recordFailure(linkId, "timeout", now());
+        }
         await stopChild(linkId);
         const latest = readStore();
         const fresh = latest.links.find(link => link.id === linkId && link.direction === "hub-initiated");
@@ -1042,11 +1116,18 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       reconnects.set(linkId, flight);
       return flight;
     },
-    notifyAuthenticatedRequest(apiKeyId: string) {
+    notifyAuthenticatedRequest(apiKeyId: string, connection?: string) {
       for (const record of store.links) {
         // A multi-route link is promoted only by its candidate's correlated readiness proof.
         if (rounds.isMultiRoute(record)) continue;
-        if (record.direction === "hub-initiated" && record.apiKeyId === apiKeyId && children.has(record.id)) {
+        const child = children.get(record.id);
+        if (record.direction === "hub-initiated" && record.apiKeyId === apiKeyId && child) {
+          if (!stopping && !holds.has(record.id) && child.stopAt === undefined
+            && connection !== undefined && connection === connectionNames.get(record.id)) {
+            forwardRecoverySpent.delete(record.id);
+            child.forwardCheck?.controller?.abort();
+            delete child.forwardCheck;
+          }
           // An authenticated catalog request proves the forward. The timed SSH liveness
           // promotion alone cannot close the window while a forward request may still be pending.
           forwardReleases.delete(record.id);
@@ -1087,6 +1168,7 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
     async stop() {
       stopping = true;
       forwardReleases.clear();
+      forwardRecoverySpent.clear();
       rounds.stop();
       try {
         await runLifecycle(async () => {
@@ -1108,7 +1190,8 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
       }
       try { await deps.flushDiagnostics?.(); } catch { /* best effort */ }
     },
-  };
+  } satisfies LinkSupervisor;
+  return supervisor;
 }
 
 export type { Pidfile };

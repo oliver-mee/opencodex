@@ -51,8 +51,8 @@ export interface OptionalListenerSet<T> {
   ingressOf(server: Server<T>): ServerIngress | undefined;
   linkRouteAllowed(url: URL, req: Request): boolean;
   linkAdmissionKeyIds(): ReadonlySet<string>;
-  onAuthenticatedCatalog(listener: (apiKeyId: string, routeProofId?: string) => void): () => void;
-  notifyAuthenticatedCatalog(apiKeyId: string, routeProofId?: string): void;
+  onAuthenticatedCatalog(listener: (apiKeyId: string, routeProofId?: string, connection?: string) => void): () => void;
+  notifyAuthenticatedCatalog(apiKeyId: string, routeProofId?: string, connection?: string): void;
   peerObservation(linkId: string): import("../../link/peer-report").LinkPeerEntry;
   linkActivity(linkId: string, now: number): LinkActivitySnapshot;
   /** Close one link's Responses WebSockets with 4401; the revoke route calls it after its commit. */
@@ -182,7 +182,7 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
       || linkChildParityRouteAllowed(url, req),
     linkAdmissionKeyIds: () => linkListener.linkAdmissionKeyIds(),
     onAuthenticatedCatalog: listener => linkListener.onAuthenticatedCatalog(listener),
-    notifyAuthenticatedCatalog: (apiKeyId, routeProofId) => linkListener.notifyAuthenticatedCatalog(apiKeyId, routeProofId),
+    notifyAuthenticatedCatalog: (apiKeyId, routeProofId, connection) => linkListener.notifyAuthenticatedCatalog(apiKeyId, routeProofId, connection),
     peerObservation: linkId => linkListener.peerObservation(linkId),
     linkActivity: (linkId, now) => linkListener.linkActivity(linkId, now),
     closeLinkSockets: linkId => linkListener.closeLinkSockets(linkId),
@@ -215,7 +215,7 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
           return fingerprints;
         },
       });
-      unregisterSupervisorAdmission ??= linkListener.onAuthenticatedCatalog(apiKeyId => supervisor.notifyAuthenticatedRequest?.(apiKeyId));
+      unregisterSupervisorAdmission ??= linkListener.onAuthenticatedCatalog((apiKeyId, _proofId, connection) => supervisor.notifyAuthenticatedRequest?.(apiKeyId, connection));
       unregisterRouteProofs ??= linkListener.onAuthenticatedCatalog((apiKeyId, routeProofId) => {
         if (routeProofId !== undefined) routeProofs.admit(apiKeyId, routeProofId);
       });

@@ -26,6 +26,18 @@ export function takeRouteProof(req: Request): string | undefined {
   return proof;
 }
 
+// Relay admission binds this observation to the original Request, not a caller-supplied header.
+const catalogConnections = new WeakMap<Request, { keyId: string; generation: string }>();
+
+export function recordCatalogConnection(req: Request, keyId: string, generation: string): void {
+  catalogConnections.set(req, { keyId, generation });
+}
+
+export function catalogConnection(req: Request, keyId: string): string | undefined {
+  const connection = catalogConnections.get(req);
+  return connection?.keyId === keyId ? connection.generation : undefined;
+}
+
 export interface RouteProofEntry {
   linkId: string;
   apiKeyId: string;

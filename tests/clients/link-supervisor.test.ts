@@ -1058,3 +1058,232 @@ test("reconciles unowned link keys at supervisor start without logging secrets",
   expect(warnings[0]).not.toContain("link:old");
   await supervisor.stop();
 });
+
+test.skipIf(process.platform === "win32" || !Bun.which("curl"))("a stalled reverse forward is replaced after SSH reconnect, while a responding forward is kept", async () => {
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
+    const path = new URL(req.url).pathname;
+    if (req.headers.get("authorization") !== "Bearer fixture") return new Response(null, { status: 401 });
+    return Response.json(path === "/v1/catalog" ? { models: ["fixture-model"] } : { output: "fixture-reply" });
+  } });
+  const reserved = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  let stale: typeof reserved | undefined;
+  const link = { ...record("hub-initiated", "lnk_0123456789abcdef"), tunnelPort: reserved.port };
+  const fake = fakeRunner();
+  const real = createSshRunner();
+  let reverse: ReturnType<typeof Bun.serve> | undefined;
+  let probe: Promise<unknown> | undefined;
+  let current = 0;
+  let tick = () => {};
+  const supervisor = createLinkSupervisor({
+    readStore: () => ({ ...baseStore(link), listenerPort: home.port! }),
+    runner: {
+      run(argv, options) {
+        // Emulate the pinned SSH control connection, but run the actual remote curl command.
+        const result = real.run(["sh", "-c", argv.at(-1)!], options);
+        probe = result;
+        return result;
+      },
+      spawnTunnel(argv) {
+        if (fake.children.length !== 1) {
+          reverse = Bun.serve({ hostname: "127.0.0.1", port: link.tunnelPort,
+            fetch: req => fetch(new Request(new URL(new URL(req.url).pathname, home.url), req)),
+          });
+        } else {
+          stale = Bun.listen({ hostname: "127.0.0.1", port: link.tunnelPort, socket: { data() {} } });
+        }
+        const child = fake.runner.spawnTunnel(argv);
+        const forward = reverse;
+        const kill = child.kill;
+        child.kill = signal => {
+          if (forward) { void forward.stop(true); reverse = undefined; }
+          else stale?.stop(true);
+          kill(signal);
+        };
+        return child;
+      },
+    },
+    now: () => current,
+    setTimer: callback => { tick = callback; return 1 as unknown as ReturnType<typeof setInterval>; },
+    clearTimer: () => {}, readPidfile: () => null, writePidfile: () => {}, removePidfile: () => {}, sshCapture: () => null,
+  });
+  const settle = async () => { for (let turn = 0; turn < 20; turn++) await Bun.sleep(10); };
+  const throughForward = (path: string, method = "GET") => fetch(`http://127.0.0.1:${link.tunnelPort}${path}`, {
+    method, headers: { authorization: "Bearer fixture" }, signal: AbortSignal.timeout(600),
+  });
+  try {
+    // Release the reserved port for the initial healthy forward. The second spawn installs a live but stalled socket.
+    reserved.stop(true);
+    supervisor.start();
+    expect(await (await throughForward("/v1/catalog")).json()).toEqual({ models: ["fixture-model"] });
+    expect(await supervisor.reconnect(link.id)).toBe(true);
+    current += 20_000;
+    tick();
+    expect(supervisor.status()[0]).toMatchObject({ state: { kind: "connected" } });
+    await expect(throughForward("/v1/catalog")).rejects.toThrow();
+    await probe;
+    await settle();
+    current += 10_000;
+    tick();
+    await probe;
+    await settle();
+    await probe;
+    await settle();
+    expect(fake.children).toHaveLength(3);
+    expect(await (await throughForward("/v1/catalog")).json()).toEqual({ models: ["fixture-model"] });
+    expect(await (await throughForward("/v1/responses", "POST")).json()).toEqual({ output: "fixture-reply" });
+    const denied = await fetch(`http://127.0.0.1:${link.tunnelPort}/v1/catalog`);
+    expect(denied.status).toBe(401);
+    for (let turn = 0; turn < 3; turn++) {
+      current += 60_000;
+      tick();
+      await probe;
+      await settle();
+    }
+    expect(fake.children).toHaveLength(3);
+  } finally {
+    await supervisor.stop();
+    await home.stop(true);
+  }
+}, 25_000);
+
+const probeTimeout: SshRunResult = { code: 28, stdout: "000", stderr: "" };
+const unknownProbe: SshRunResult = { code: 255, stdout: "", stderr: "Connection reset" };
+function forwardReviewHarness(homePort: number, run: () => Promise<SshRunResult>, tunnelPort = 19002) {
+  const link = { id: "lnk_0123456789abcdef", alias: "child.example", direction: "hub-initiated", tunnelPort,
+    apiKeyId: "fixture-key", hostKeyFingerprint: "SHA256:abcdefghijklmnop", createdAt: "2026-09-25T00:00:00.000Z" } as const;
+  let clock = 0;
+  let tick = () => {};
+  const exits: Array<(code: number) => void> = [];
+  const killed: number[] = [];
+  const supervisor = createLinkSupervisor({
+    readStore: () => ({ version: 1, listenerPort: homePort, links: [link] }),
+    runner: { run, spawnTunnel(argv) {
+      const pid = exits.length + 1;
+      const exit = Promise.withResolvers<number>();
+      exits.push(exit.resolve);
+      return { pid, argv, exited: exit.promise, kill() { killed.push(pid); exit.resolve(143); } };
+    } },
+    now: () => clock, random: () => 0, setTimer: fn => { tick = fn; return 1 as unknown as ReturnType<typeof setInterval>; },
+    clearTimer() {}, readPidfile: () => null, writePidfile() {}, removePidfile() {}, sshCapture: () => null,
+  });
+  return { supervisor, exits, killed, link, advance(ms: number) { clock += ms; tick(); } };
+}
+
+async function waitForProbe(check: () => boolean) {
+  for (let i = 0; i < 100 && !check(); i++) await Bun.sleep(5);
+  expect(check()).toBe(true);
+}
+
+test.skipIf(process.platform === "win32" || !Bun.which("curl"))("a responsive forward must survive a temporary stall on the Home listener", async () => {
+  let homeResponds = false;
+  let relayed = 0;
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    if (homeResponds) return new Response(null, { status: 401 });
+    return new Promise<Response>(resolve => req.signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true }));
+  } });
+  // The reverse path stays connected to the correct Home throughout; only Home HTTP is stalled.
+  const forward = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    relayed++;
+    return fetch(new URL("/readyz", home.url), { signal: req.signal });
+  } });
+  const runner = createSshRunner();
+  let runs = 0;
+  let pending: Promise<SshRunResult> | undefined;
+  const h = forwardReviewHarness(home.port!, () => {
+    runs++;
+    return pending = runner.run(["curl", "-q", "--noproxy", "*", "--silent", "--max-time", "0.2", "--output", "/dev/null", "--write-out", "%{http_code}", String(forward.url)]).then(result => {
+      expect(result).toMatchObject(runs <= 2 ? probeTimeout : { code: 0, stdout: "401" });
+      if (runs === 2) homeResponds = true;
+      return result;
+    });
+  }, forward.port);
+  try {
+    h.supervisor.start();
+    h.advance(15_000);
+    await pending;
+    await Bun.sleep(30);
+    h.advance(10_000);
+    await pending;
+    await Bun.sleep(100);
+    expect(h.killed).toEqual([]);
+    expect(relayed).toBe(3);
+    expect((await fetch(forward.url)).status).toBe(401);
+  } finally { await h.supervisor.stop(); await forward.stop(true); await home.stop(true); }
+});
+
+test("real authenticated admission rearms recovery after the replacement SSH probe is inconclusive", async () => {
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 401 }) });
+  let runs = 0;
+  const h = forwardReviewHarness(home.port!, async () => {
+    runs++;
+    return h.exits.length === 2 ? unknownProbe : probeTimeout;
+  });
+  try {
+    h.supervisor.start();
+    h.advance(15_000);
+    await waitForProbe(() => runs === 1);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await waitForProbe(() => h.exits.length === 2);
+    const initialRuns = runs;
+    h.advance(15_000);
+    await waitForProbe(() => runs === initialRuns + 1);
+    await Bun.sleep(10);
+    h.supervisor.notifyAuthenticatedRequest?.(h.link.apiKeyId, h.supervisor.connectionGeneration?.(h.link.id));
+    h.exits[1]!(255);
+    await Bun.sleep(10);
+    h.advance(5_000);
+    expect(h.exits).toHaveLength(3);
+    h.advance(15_000);
+    await waitForProbe(() => runs === initialRuns + 2);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await Bun.sleep(100);
+    expect(h.exits).toHaveLength(4);
+  } finally { await h.supervisor.stop(); await home.stop(true); }
+});
+test("one replacement for a continuing stall despite an old or unbound catalogue admission", async () => {
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 401 }) });
+  let runs = 0;
+  const h = forwardReviewHarness(home.port!, async () => { runs++; return probeTimeout; });
+  try {
+    h.supervisor.start();
+    const original = h.supervisor.connectionGeneration?.(h.link.id);
+    h.advance(15_000);
+    await waitForProbe(() => runs === 1);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await waitForProbe(() => h.exits.length === 2);
+    h.supervisor.notifyAuthenticatedRequest?.(h.link.apiKeyId, original);
+    h.supervisor.notifyAuthenticatedRequest?.(h.link.apiKeyId);
+    const initialRuns = runs;
+    h.advance(15_000);
+    await waitForProbe(() => runs === initialRuns + 1);
+    await Bun.sleep(10);
+    h.advance(60_000);
+    h.advance(60_000);
+    expect(runs).toBe(initialRuns + 1);
+    expect(h.exits).toHaveLength(2);
+    expect(h.killed).toEqual([1]);
+  } finally { await h.supervisor.stop(); await home.stop(true); }
+});
+
+test("a late probe result cannot stop the SSH generation created by manual reconnect", async () => {
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 401 }) });
+  let runs = 0;
+  const late = Promise.withResolvers<SshRunResult>();
+  const h = forwardReviewHarness(home.port!, async () => ++runs <= 2 ? probeTimeout : late.promise);
+  try {
+    h.supervisor.start();
+    h.advance(15_000);
+    await waitForProbe(() => runs === 1);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await waitForProbe(() => runs === 3);
+    expect(await h.supervisor.reconnect(h.link.id)).toBe(true);
+    late.resolve(probeTimeout);
+    await Bun.sleep(30);
+    expect(h.killed).toEqual([1]);
+    expect(h.exits).toHaveLength(2);
+  } finally { await h.supervisor.stop(); await home.stop(true); }
+});

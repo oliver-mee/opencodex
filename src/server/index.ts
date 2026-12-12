@@ -665,7 +665,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       loopbackRouteAllowed,
       managementIngressRouteAllowed,
       linkRouteAllowed: optionalListeners.linkRouteAllowed, linkPolicy,
-      onAuthenticatedCatalog: (apiKeyId, routeProofId) => { optionalListeners.notifyAuthenticatedCatalog(apiKeyId, routeProofId); deps.observeAuthenticatedCatalog?.(apiKeyId, routeProofId); },
+      onAuthenticatedCatalog: (apiKeyId, routeProofId, connection) => { optionalListeners.notifyAuthenticatedCatalog(apiKeyId, routeProofId, connection); deps.observeAuthenticatedCatalog?.(apiKeyId, routeProofId); },
       packageTreeChangedResponse,
       serverBusyResponse,
       runAdmittedHttpTurn,

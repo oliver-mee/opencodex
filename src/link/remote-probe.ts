@@ -1,3 +1,6 @@
+import { buildExecArgv } from "./ssh-argv";
+import type { SshRunner } from "./ssh-runner";
+import type { LinkRecord } from "./store";
 import { windowsChildHttpArgv } from "./remote-windows";
 import { isRouteProofId, LINK_ROUTE_PROOF_HEADER } from "./route-proof";
 import { MEMORY_DRAIN_RESTART_MS, REPLACEMENT_READY_TIMEOUT_MS } from "../lib/system-restart-contract";
@@ -51,4 +54,19 @@ export function isChildHealth(value: unknown, role: "standalone" | "client", exp
   const body = value as Record<string, unknown>;
   return body.port === expectedPort && body.service === "opencodex" && Number.isInteger(body.pid) && (body.pid as number) > 0
     && (role === "client" ? body.role === "client" : (body.role === undefined || body.role === "standalone") && body.restartCapability === "v1");
+}
+
+/** An HTTP response from the Child's reverse port, even 401, proves transport only. A remote
+ * curl timeout with no HTTP status is distinct from an SSH failure or a missing remote curl. */
+export async function probeReverseForward(runner: SshRunner, record: LinkRecord, knownHostsFile: string, signal: AbortSignal): Promise<"responded" | "stalled" | "unknown"> {
+  try {
+    const result = await runner.run(buildExecArgv({
+      alias: record.alias, knownHostsFile, route: record.explicitRoute ?? null,
+      argv: ["sh", "-c", 'exec curl -q --noproxy "*" --silent --connect-timeout 3 --max-time 5 --output /dev/null --write-out "%{http_code}" "$1"',
+        "ocx-forward-probe", `http://127.0.0.1:${record.tunnelPort}/readyz`],
+    }), { signal, timeoutMs: 20_000, maxOutputBytes: 1024 });
+    if (result.code === 0 && /^[1-5]\d\d$/.test(result.stdout)) return "responded";
+    if (result.code === 28 && result.stdout === "000") return "stalled";
+  } catch { /* No verdict without a bounded remote HTTP result. */ }
+  return "unknown";
 }

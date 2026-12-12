@@ -8,6 +8,7 @@ import { createLinkRelaySessions } from "../../src/server/index/link-relay-sessi
 import { createLinkListenerLifecycle } from "../../src/server/index/link-listener";
 import { createOptionalListenerSet } from "../../src/server/index/optional-listeners";
 import { serviceApiTokenFingerprint } from "../../src/lib/service-secrets";
+import { catalogConnection } from "../../src/link/route-proof";
 import type { LinkStore } from "../../src/link/store";
 import type { OcxConfig } from "../../src/types";
 import { LINK_RELAY_AUTH_PATH, LINK_RELAY_PROBE_HEADER, LINK_RELAY_SESSION_HEADER, linkRelayChallenge, linkRelayProof } from "../../src/link/relay-auth";
@@ -405,4 +406,26 @@ describe("connection-bound link relay", () => {
       expect(response.status).toBe(503); expect(await response.text()).toBe("unavailable");
     } finally { await home.stop(true); }
   });
+});
+
+
+test("catalogue admission can use only the generation of the verified relay request", async () => {
+  let generation = "fixture:1";
+  const seen: Array<string | undefined> = [];
+  const relay = createLinkRelaySessions({ fingerprints: () => [fp], connectionGeneration: () => generation });
+  const home = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req, server) => relay.dispatch(req, server, async admitted => {
+    seen.push(catalogConnection(admitted, keyId));
+    expect(catalogConnection(admitted, "other-key")).toBeUndefined();
+    return Response.json({ models: [] });
+  }) });
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  try {
+    const { url, proof } = proofUrl(home.port!);
+    expect((await rawGet(url, agent)).status).toBe(204);
+    generation = "fixture:2";
+    const catalog = new URL("/v1/catalog", home.url);
+    expect((await rawGet(catalog, agent, { [LINK_RELAY_SESSION_HEADER]: proof.nonce })).status).toBe(200);
+    expect((await fetch(catalog, { headers: { "x-opencodex-link-connection": generation } })).status).toBe(200);
+    expect(seen).toEqual(["fixture:1", undefined]);
+  } finally { agent.destroy(); await home.stop(true); }
 });

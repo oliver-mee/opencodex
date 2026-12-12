@@ -85,8 +85,8 @@ export interface LinkListenerLifecycle<T> {
   ensureStarted(): Promise<void>;
   linkAdmissionKeyIds(): ReadonlySet<string>;
   /** A key-admitted catalog request; routeProofId is a multi-route readiness proof it carried (src/link/route-proof.ts). */
-  onAuthenticatedCatalog(listener: (apiKeyId: string, routeProofId?: string) => void): () => void;
-  notifyAuthenticatedCatalog(apiKeyId: string, routeProofId?: string): void;
+  onAuthenticatedCatalog(listener: (apiKeyId: string, routeProofId?: string, connection?: string) => void): () => void;
+  notifyAuthenticatedCatalog(apiKeyId: string, routeProofId?: string, connection?: string): void;
   /** What this Home last learned of a Child over the link; empty until it relays a request. */
   peerObservation(linkId: string): LinkPeerEntry;
   /** Relayed model traffic for one link (D5); legacy key admissions count against every link. */
@@ -128,7 +128,7 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
   let ensureFlight: Promise<void> | undefined;
   let closeFlight: Promise<void> | undefined;
   let stopped = false;
-  const authenticatedCatalogListeners = new Set<(apiKeyId: string, routeProofId?: string) => void>();
+  const authenticatedCatalogListeners = new Set<(apiKeyId: string, routeProofId?: string, connection?: string) => void>();
   const catalogServedListeners = new Set<(served: LinkCatalogServed) => void>();
   let lifecycleStatus: LinkListenerStatus = { state: "off", port: null, reason: null };
   const peers = createLinkPeerObservations();
@@ -403,8 +403,8 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
       authenticatedCatalogListeners.add(listener);
       return () => { authenticatedCatalogListeners.delete(listener); };
     },
-    notifyAuthenticatedCatalog(apiKeyId, routeProofId) {
-      for (const listener of authenticatedCatalogListeners) listener(apiKeyId, routeProofId);
+    notifyAuthenticatedCatalog(apiKeyId, routeProofId, connection) {
+      for (const listener of authenticatedCatalogListeners) listener(apiKeyId, routeProofId, connection);
     },
     peerObservation: linkId => peers.get(linkId),
     linkActivity: (linkId, now) => activity.snapshot(linkId, now),

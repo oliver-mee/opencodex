@@ -11,6 +11,7 @@ import { HOME_UNREACHABLE_CODE } from "../../client/home-unreachable";
 import type { LinkSessionGrant, LinkUpgradeOutcome } from "./link-websocket";
 import type { LinkTrafficBook } from "../../link/traffic";
 import { LINK_HOME_FEATURES_HEADER } from "../../link/request-compression";
+import { recordCatalogConnection } from "../../link/route-proof";
 import { linkRelayWaitObserver } from "./link-websocket-limits";
 
 const RELAY_ERROR_BODY_LIMIT = 4_096;
@@ -191,6 +192,10 @@ export function createLinkRelaySessions(options: LinkRelaySessionOptions) {
         if (session.peer !== peerOf(req, server as Server<unknown>) || Date.now() >= session.expiresAt
           || !options.fingerprints(session.keyId, session.linkId).includes(session.fingerprint)) {
           release(); return refuse();
+        }
+        if (sessionGeneration !== undefined && url.pathname === "/v1/catalog" && url.search === ""
+          && (req.method === "GET" || req.method === "HEAD")) {
+          recordCatalogConnection(req, session.keyId, sessionGeneration);
         }
         // Keep the native Request identity: Bun's requestIP/timeout APIs need the original request.
         // The link turn header is ours alone (src/server/link-turn.ts): never accepted from a peer.

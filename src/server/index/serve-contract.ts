@@ -45,8 +45,8 @@ export interface ServeOptionsContext {
   loopbackRouteAllowed: (url: URL, req: Request) => boolean;
   managementIngressRouteAllowed: (url: URL, req: Request) => boolean;
   linkRouteAllowed: (url: URL, req: Request) => boolean;
-  /** A key-admitted catalog request; routeProofId is a multi-route readiness proof it carried (src/link/route-proof.ts). */
-  onAuthenticatedCatalog: (apiKeyId: string, routeProofId?: string) => void;
+  /** A key-admitted catalog request, its optional route proof, and its verified relay session generation. */
+  onAuthenticatedCatalog: (apiKeyId: string, routeProofId?: string, connection?: string) => void;
   linkPolicy: () => RequestPolicyView;
   packageTreeChangedResponse: (
     req: Request,
