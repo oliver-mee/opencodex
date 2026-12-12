@@ -70,3 +70,39 @@ export async function probeReverseForward(runner: SshRunner, record: LinkRecord,
   } catch { /* No verdict without a bounded remote HTTP result. */ }
   return "unknown";
 }
+/** A local reply before SSH setup cannot vouch for the Home during the remote HTTP check. */
+export async function confirmReverseForward(runner: SshRunner, record: LinkRecord, knownHostsFile: string, homePort: number, signal: AbortSignal): Promise<"responded" | "stalled" | "unknown"> {
+  const monitor = new AbortController();
+  const proofSignal = AbortSignal.any([signal, monitor.signal]);
+  const homeResponds = async (): Promise<boolean> => {
+    try {
+      const response = await fetch(`http://127.0.0.1:${homePort}/readyz`, {
+        redirect: "error", keepalive: false, signal: AbortSignal.any([proofSignal, AbortSignal.timeout(2_000)]),
+      });
+      void response.body?.cancel().catch(() => {});
+      return response.status === 401;
+    } catch { return false; }
+  };
+  if (!await homeResponds() || proofSignal.aborted) return "unknown";
+
+  let pending: Promise<void> | undefined;
+  const sampleHome = (): void => {
+    if (pending || proofSignal.aborted) return;
+    pending = homeResponds().then(healthy => {
+      if (!healthy) monitor.abort();
+    }).finally(() => { pending = undefined; });
+  };
+  const remote = probeReverseForward(runner, record, knownHostsFile, proofSignal);
+  sampleHome();
+  const timer = setInterval(sampleHome, 1_000);
+  try {
+    const confirmation = await remote;
+    if (confirmation !== "stalled") return confirmation;
+    clearInterval(timer);
+    await pending;
+    return !proofSignal.aborted && await homeResponds() && !proofSignal.aborted ? "stalled" : "unknown";
+  } finally {
+    clearInterval(timer);
+    monitor.abort();
+  }
+}

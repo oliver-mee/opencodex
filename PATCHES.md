@@ -10,4 +10,4 @@
 | Claude child dotenv | Keep project .env files out of the Claude Code child process. | [Upstream #9289](https://github.com/lidge-jun/opencodex/pull/9289) at `1f85527f1`. |
 | Claude command shim | Opt-in Claude command shim on Linux and macOS. | [Upstream #8958](https://github.com/lidge-jun/opencodex/pull/8958) at `f110c2a7b`. |
 | Bundled operating skill | `ocx skills` reads the bundled operating skill offline. Help-text and docs conflicts resolved by keeping both sides. | [Upstream #9154](https://github.com/lidge-jun/opencodex/pull/9154) at `ecb0a3bf1`. |
-| Remote Link reverse-forward recovery | Confirm a stalled new reverse forward after verifying local Home health, then replace only the owning SSH process. | Local carry of upstream-dev commits `1ebe788c7` and `598441c84`; not submitted. |
+| Remote Link reverse-forward recovery | Confirm a stalled new reverse forward while confirming local Home health, then replace only the owning SSH process. | Local carry of upstream-dev commits `1ebe788c7` and `598441c84` and `be9cd9e7d`; not submitted. |

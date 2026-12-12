@@ -1287,3 +1287,79 @@ test("a late probe result cannot stop the SSH generation created by manual recon
     expect(h.exits).toHaveLength(2);
   } finally { await h.supervisor.stop(); await home.stop(true); }
 });
+
+test.skipIf(process.platform === "win32" || !Bun.which("curl"))("a Home-only stall during confirmation must not replace a working forward", async () => {
+  let acceptHomeProbe = false;
+  let healthy = false;
+  let forwarded = 0;
+  let direct = 0;
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    const throughForward = req.headers.get("x-fixture-forwarded") === "yes";
+    if (throughForward) forwarded++;
+    else direct++;
+    if (healthy || acceptHomeProbe) return new Response(null, { status: 401 });
+    return new Promise<Response>(resolve => req.signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true }));
+  } });
+  const forward = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    return fetch(new URL("/readyz", home.url), { signal: req.signal, headers: { "x-fixture-forwarded": "yes" } });
+  } });
+  const real = createSshRunner();
+  let runs = 0;
+  let pending: Promise<SshRunResult> | undefined;
+  const h = forwardReviewHarness(home.port!, () => {
+    runs++;
+    // The Home answered once, then becomes unresponsive before the separate SSH exec reaches it.
+    if (runs === 3) acceptHomeProbe = false;
+    return pending = real.run(["curl", "-q", "--noproxy", "*", "--silent", "--max-time", "0.3", "--output", "/dev/null", "--write-out", "%{http_code}", String(forward.url)]).then(result => {
+      expect(result).toMatchObject(probeTimeout);
+      if (runs === 2) acceptHomeProbe = true;
+      return result;
+    });
+  }, forward.port);
+  try {
+    h.supervisor.start();
+    h.advance(15_000);
+    await pending;
+    await Bun.sleep(20);
+    h.advance(10_000);
+    await pending;
+    await waitForProbe(() => runs === 3);
+    await pending;
+    await Bun.sleep(100);
+    expect(direct).toBeGreaterThanOrEqual(2);
+    expect(forwarded).toBe(3);
+    healthy = true;
+    expect((await fetch(forward.url)).status).toBe(401);
+    await Bun.sleep(50);
+    expect(h.killed).toEqual([]);
+  } finally { await h.supervisor.stop(); await forward.stop(true); await home.stop(true); }
+});
+test("a failed local sample vetoes replacement even if Home recovers before confirmation ends", async () => {
+  let runs = 0;
+  let localSamples = 0;
+  const missed = Promise.withResolvers<void>();
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    if (runs === 3 && ++localSamples === 2) {
+      missed.resolve();
+      return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 401 });
+  } });
+  const confirmation = Promise.withResolvers<SshRunResult>();
+  const h = forwardReviewHarness(home.port!, async () => ++runs < 3 ? probeTimeout : confirmation.promise);
+  try {
+    h.supervisor.start();
+    h.advance(15_000);
+    await waitForProbe(() => runs === 1);
+    await Bun.sleep(10);
+    h.advance(10_000);
+    await waitForProbe(() => runs === 3);
+    // The first local sample answers, then the periodic one fails while SSH is pending.
+    await Promise.race([missed.promise, Bun.sleep(1_750)]);
+    expect(localSamples).toBeGreaterThanOrEqual(2);
+    expect((await fetch(home.url)).status).toBe(401);
+    confirmation.resolve(probeTimeout);
+    await Bun.sleep(75);
+    expect(h.killed).toEqual([]);
+  } finally { confirmation.resolve(probeTimeout); await h.supervisor.stop(); await home.stop(true); }
+});

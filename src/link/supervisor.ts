@@ -22,7 +22,7 @@ import { effectiveLinkRoutes, emptyLinkStore, readLinkStore, type LinkRecord, ty
 import { CANDIDATE_KILL_GRACE_MS, createRouteRounds, type LinkRouteStatus } from "./route-rounds";
 import { linkSuspendedByRevoke, operationsJournalPath, revokeSuspensions } from "./operations-journal";
 import type { RouteProofRegistry } from "./route-proof";
-import { probeReverseForward } from "./remote-probe";
+import { confirmReverseForward, probeReverseForward } from "./remote-probe";
 
 export type LinkTunnelStatus =
   | {
@@ -736,18 +736,11 @@ export function createLinkSupervisor(deps: LinkSupervisorDeps = {}): LinkSupervi
         check.nextAt = now() + FORWARD_CHECK_RETRY_MS;
         return;
       }
-      // A stalled Home listener would look identical through a perfectly healthy reverse forward.
       try {
-        const response = await fetch(`http://127.0.0.1:${homePort}/readyz`, {
-          redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]),
-        });
-        void response.body?.cancel().catch(() => {});
-        if (!current() || response.status !== 401) return;
-        // Both earlier timeouts can belong to a Home stall that just ended.
-        const confirmation = await probeReverseForward(runner, record, linkKnownHostsPath(), controller.signal);
+        const confirmation = await confirmReverseForward(runner, record, linkKnownHostsPath(), homePort, controller.signal);
         if (!current()) return;
         if (confirmation === "responded") forwardRecoverySpent.delete(record.id);
-        if (confirmation === "stalled") await supervisor.reconnect(record.id, child);
+        if (confirmation === "stalled" && !lifecycleFlight) await supervisor.reconnect(record.id, child);
       } finally {
         delete child.forwardCheck;
       }
