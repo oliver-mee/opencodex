@@ -12,3 +12,7 @@ Install the resulting tarball with `pnpm add --global <absolute-tarball>`. Apply
 omevps runs `ome-2.100.11-6`, installed via pnpm from a package built on omelaptop. The package SHA-256 is `174c570927956370446df64f87f6408a376882485279f4f339f5190ac5cbcba2`. Its archive is under `~/.local/share/opencodex/releases/2.100.11-ome.6/`.
 
 For rollback, install the saved `~/.local/share/opencodex/releases/2.100.11-ome.5/opencodex-2.100.11-ome.5.tgz` with `pnpm add --global` and run `ocx service restart`. Confirm the CLI and proxy both report 2.100.11-ome.5.
+
+## Remote Link recovery release
+
+`ome-2.100.11-7` packages the reviewed Home carry `13d7fffcfc4d84e17bc29f420d81b36b213c296b` for Linux arm64. The Mac keeps its installed native Rust client and existing pairing. For this rollout, the immediate rollback is the verified `2.100.11-ome.6` tarball recorded above.
